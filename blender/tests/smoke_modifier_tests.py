@@ -12,6 +12,7 @@ import importlib.util
 import math
 import os
 import sys
+import time
 import traceback
 
 import bpy
@@ -677,6 +678,264 @@ def test_speed_settings():
     check(smoke.right - smoke.left > 0.3, "the explosion did not spread")
     check(smoke.has_flame, "the explosion did not burn")
 
+# --------------------------------------------------------------------------------------------
+# Pyro Particles.
+
+
+def particle_object(location=(0.0, 0.0, 1.0), emitter=None, **inputs):
+    """A small cube with a Pyro Particles modifier (Custom; settings in `inputs`), after a Pyro
+    Emitter if `emitter` gives its settings."""
+    reset()
+    obj = add_cube("Particles", location, 0.3)
+    emitter_group, _simulation = smoke_assets.build_assets(mark=False)
+    if emitter is not None:
+        emitting = obj.modifiers.new("Pyro Emitter", "NODES")
+        emitting.node_group = emitter_group
+        for name, value in emitter.items():
+            set_input(emitting, name, value)
+    modifier = obj.modifiers.new("Pyro Particles", "NODES")
+    modifier.node_group = bpy.data.node_groups[smoke_assets.PARTICLE_MODIFIER]
+    for name, value in {"Preset": "Custom", **inputs}.items():
+        set_input(modifier, name, value)
+    return obj, modifier
+
+
+# Particles that only move ballistically: no launch speed, drag, swirls or ground.
+STILL = {"Inherit Velocity": 0.0, "Normal Speed": 0.0, "Spread": 0.0, "Drag": 0.0,
+         "Ground": False, "Lifetime Variation": 0.0, "Size Variation": 0.0}
+
+
+def particles(obj, frame):
+    """The particles of an object at a frame (pyro points left out): world positions and their
+    attributes."""
+    bpy.context.scene.frame_set(frame)
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    geometry = evaluated.evaluated_geometry()  # Keeps the point cloud alive.
+    cloud = geometry.pointcloud
+    result = {"position": np.zeros((0, 3)), "velocity": np.zeros((0, 3)), "age": np.zeros(0)}
+    if cloud is None or not len(cloud.attributes["position"].data):
+        return result
+    for name in ("position", "velocity", "age", "life", "radius", "glow", "pyro"):
+        if name not in cloud.attributes:
+            continue
+        data = cloud.attributes[name].data
+        width = 3 if name in ("position", "velocity") else 1
+        values = np.zeros(len(data) * width)
+        data.foreach_get("vector" if width == 3 else "value", values)
+        result[name] = values.reshape(-1, 3) if width == 3 else values
+    matrix = np.array(evaluated.matrix_world)
+    result["position"] = result["position"] @ matrix[:3, :3].T + matrix[:3, 3]
+    if "pyro" in result:
+        keep = result.pop("pyro") < 0.5
+        result = {name: values[keep] if len(values) == len(keep) else values
+                  for name, values in result.items()}
+    return result
+
+
+def run_particles(obj, last, move=None, first=1):
+    points = None
+    for frame in range(first, last + 1):
+        if move is not None:
+            move(frame)
+        points = particles(obj, frame)
+    return points
+
+
+def test_particles_fall_under_gravity():
+    """Particles fall freely under gravity (velocity -9.81 m/s per second of age), and with the
+    ground on they bounce and stay above it."""
+    obj, _modifier = particle_object(**STILL, **{"Rate": 300.0, "End Frame": 3.0,
+                                                 "Lifetime": 10.0})
+    points = run_particles(obj, 15)
+    error = np.abs(points["velocity"][:, 2] + 9.81 * points["age"]).max()
+    drop = 1.15 - points["position"][:, 2].max()
+    print(f"  {len(points['age'])} particles, ages {points['age'].min():.2f}-"
+          f"{points['age'].max():.2f} s; largest error of vz = -9.81 age: {error:.4f}; the "
+          f"highest fell {drop:.2f}")
+    check(len(points["age"]) > 5, "too few particles")
+    check(error < 0.02, "the particles do not fall under gravity")
+    check(np.abs(points["velocity"][:, :2]).max() < 1e-4, "they move sideways")
+    check(drop > 0.5 * 9.81 * points["age"].min() ** 2 - 0.05, "they did not fall far enough")
+
+    obj, _modifier = particle_object(**{**STILL, "Ground": True, "Bounciness": 0.5},
+                                     **{"Rate": 300.0, "End Frame": 3.0, "Lifetime": 10.0,
+                                        "Ground Height": 0.5})
+    lowest, rising = [], 0
+    for frame in range(1, 41):
+        points = particles(obj, frame)
+        if len(points["age"]):
+            lowest.append(points["position"][:, 2].min())
+            rising = max(rising, int((points["velocity"][:, 2] > 0.1).sum()))
+    print(f"  with a ground at 0.5: lowest {min(lowest):.3f}, up to {rising} bouncing up")
+    check(min(lowest) > 0.5 - 1e-3, "particles went through the ground")
+    check(rising > 0, "no particle bounced")
+
+
+def test_particles_inherit_velocity():
+    """New particles take the moving emitter's velocity (times Inherit Velocity), and a Pyro
+    Emitter's points' velocity when emitted from them."""
+    for inherit in (1.0, 0.5):
+        obj, _modifier = particle_object(**{**STILL, "Inherit Velocity": inherit},
+                                         **{"Rate": 600.0, "Gravity": (0.0, 0.0, 0.0)})
+
+        def move(frame):
+            obj.location = (0.0, 0.05 * (frame - 1), 1.0)  # 1.5 m/s at 30 fps.
+
+        points = run_particles(obj, 8, move)
+        mean = points["velocity"].mean(axis=0)
+        print(f"  Inherit Velocity {inherit}: {len(points['age'])} particles, mean velocity "
+              f"{np.round(mean, 3)} (the cube moves 1.5 m/s in y)")
+        check(abs(mean[1] - 1.5 * inherit) < 0.05 and abs(mean[0]) < 0.05
+              and abs(mean[2]) < 0.05, "the particles do not inherit the emitter's motion")
+
+    obj, _modifier = particle_object(
+        emitter={"Preset": "Custom", "Emit Type": "Volume", "Initial Velocity": True,
+                 "Velocity": (0.0, 0.0, 2.0)},
+        **{**STILL, "Inherit Velocity": 1.0, "Rate": 600.0, "Gravity": (0.0, 0.0, 0.0)})
+    points = run_particles(obj, 6)
+    mean = points["velocity"].mean(axis=0)
+    start = points["position"] - points["velocity"] * points["age"][:, None]
+    reach = np.abs(start - np.array([0.0, 0.0, 1.0])).max()
+    print(f"  from Pyro Emitter points moving 2 m/s up: {len(points['age'])} particles, mean "
+          f"velocity {np.round(mean, 3)}; started up to {reach:.2f} from the cube's centre")
+    check(abs(mean[2] - 2.0) < 0.05 and np.abs(mean[:2]).max() < 0.05,
+          "the particles do not inherit the pyro points' velocity")
+    check(reach < 0.3, "the particles did not start at the pyro points")
+
+
+def test_particles_die_after_lifetime():
+    """Particles live Lifetime seconds, shrinking and their glow fading as they age."""
+    obj, _modifier = particle_object(**{**STILL, "Rate": 600.0, "Lifetime": 0.2,
+                                        "End Frame": 5.0, "End Size": 0.2, "Glow": 10.0})
+    young = run_particles(obj, 6)
+    alive = run_particles(obj, 9, first=7)
+    gone = run_particles(obj, 14, first=10)
+    shrink = np.corrcoef(young["age"], young["radius"])[0, 1]
+    fade = np.corrcoef(young["age"], young["glow"])[0, 1]
+    print(f"  frame 6: {len(young['age'])} particles, oldest {young['age'].max():.3f} s, "
+          f"age-radius correlation {shrink:.2f}, age-glow {fade:.2f}; frame 9: "
+          f"{len(alive['age'])}; frame 14: {len(gone['age'])}")
+    check(young["age"].max() <= 0.2 + 1e-4, "a particle outlived its lifetime")
+    check(shrink < -0.9 and fade < -0.9, "particles do not shrink and fade with age")
+    check(len(alive["age"]) > 0, "particles died too soon")
+    check(len(gone["age"]) == 0, "particles live on after their lifetime")
+
+
+def wind_object(speed):
+    """An object whose geometry is a volume with a 'velocity' grid of `speed` in x."""
+    tree = bpy.data.node_groups.new("Wind", "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    b = smoke_assets.Builder(tree)
+    group_in, group_out = b.new("NodeGroupInput"), b.new("NodeGroupOutput")
+    fog = b.new("GeometryNodeMeshToVolume")
+    b.link(group_in.outputs[0], fog.inputs["Mesh"])
+    fog.inputs["Resolution Mode"].default_value = "Size"
+    fog.inputs["Voxel Size"].default_value = 0.2
+    to_grid = b.new("GeometryNodeFieldToGrid", data_type="VECTOR")
+    to_grid.grid_items.clear()
+    to_grid.grid_items.new("VECTOR", "Velocity")
+    b.link(smoke_assets.get_grid(b, fog.outputs[0], "density"), to_grid.inputs["Topology"])
+    to_grid.inputs["Velocity"].default_value = (speed, 0.0, 0.0)
+    b.link(smoke_assets.put_grid(b, fog.outputs[0], "velocity", to_grid.outputs["Velocity"],
+                                 "VECTOR"), group_out.inputs[0])
+    wind = add_cube("Wind", (0.0, 0.0, 1.0), 4.0)
+    wind.modifiers.new("Wind", "NODES").node_group = tree
+    return wind
+
+
+def test_particles_follow_smoke():
+    """Follow Smoke carries the particles with the smoke's velocity grid: a volume of wind
+    blowing 3 m/s in x, and a Pyro Simulation's rising smoke. Without smoke it does nothing."""
+    def run(follow, smoke=True):
+        obj, modifier = particle_object(**{**STILL, "Rate": 300.0,
+                                           "Gravity": (0.0, 0.0, 0.0), "Follow Smoke": follow})
+        if smoke:
+            set_input(modifier, "Smoke Object", wind_object(3.0))
+        points = run_particles(obj, 15)
+        return points, [w.message for w in modifier.node_warnings]
+
+    still, _ = run(0.0)
+    carried, warnings = run(10.0)
+    alone, alone_warnings = run(10.0, smoke=False)
+    print(f"  mean x velocity: {still['velocity'][:, 0].mean():.2f} not following, "
+          f"{carried['velocity'][:, 0].mean():.2f} following, "
+          f"{alone['velocity'][:, 0].mean():.2f} without smoke; mean x "
+          f"{still['position'][:, 0].mean():.2f} / {carried['position'][:, 0].mean():.2f}; "
+          f"warnings {warnings} {alone_warnings}")
+    check(abs(still["velocity"][:, 0].mean()) < 1e-3, "particles move without following")
+    settled = carried["velocity"][carried["age"] > 0.4, 0]
+    print(f"  particles older than 0.4 s move {settled.mean():.3f} m/s in x")
+    check(len(settled) and abs(settled.mean() - 3.0) < 0.06, "particles do not follow the wind")
+    check(carried["position"][:, 0].mean() > still["position"][:, 0].mean() + 0.2,
+          "following did not change the paths")
+    check(not warnings and not alone_warnings, "Follow Smoke warns")
+    check(abs(alone["velocity"][:, 0].mean()) < 1e-3, "Follow Smoke without smoke moved them")
+
+    # A real Pyro Simulation's rising smoke lifts them.
+    reset()
+    smoke, _sim = smoke_emitter(**{"Voxel Size": 0.0625})
+    smoke.modifiers["Probe"].show_viewport = False
+    obj = add_cube("Embers", (0.3, -0.2, 0.25), 0.2)
+    modifier = obj.modifiers.new("Pyro Particles", "NODES")
+    modifier.node_group = bpy.data.node_groups[smoke_assets.PARTICLE_MODIFIER]
+    for name, value in {"Preset": "Custom", **STILL, "Rate": 300.0,
+                        "Gravity": (0.0, 0.0, 0.0), "Follow Smoke": 5.0,
+                        "Smoke Object": smoke}.items():
+        set_input(modifier, name, value)
+    lifted = run_particles(obj, 16)
+    print(f"  in a Pyro Simulation's smoke: mean vertical speed "
+          f"{lifted['velocity'][:, 2].mean():.3f}, mean height "
+          f"{lifted['position'][:, 2].mean():.3f} (start 0.25)")
+    check(lifted["velocity"][:, 2].mean() > 0.05, "the rising smoke does not lift particles")
+
+
+def test_particle_presets_and_speed():
+    """A new Pyro Particles shows the Sparks preset (glowing points with the particle
+    material); Debris instances icospheres; and 50k particles step quickly."""
+    reset()
+    obj = add_cube("Sparks", (0.0, 0.0, 1.0), 0.3)
+    smoke_assets.build_assets(mark=False)
+    modifier = obj.modifiers.new("Pyro Particles", "NODES")
+    modifier.node_group = bpy.data.node_groups[smoke_assets.PARTICLE_MODIFIER]
+    bpy.context.view_layer.update()
+
+    def value(name):
+        return pyro_tools.modifier_input(modifier, name).value
+
+    sparks = smoke_assets.PARTICLE_PRESETS["Sparks"]
+    check(value("Preset") == "Sparks" and abs(value("Glow") - sparks["Glow"]) < 1e-6,
+          "a new Pyro Particles shows no preset")
+    for frame in range(1, 6):
+        bpy.context.scene.frame_set(frame)
+    geometry = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).evaluated_geometry()
+    cloud = geometry.pointcloud
+    check(cloud is not None and len(cloud.attributes["position"].data) > 20, "no sparks")
+    check(cloud.materials[0].name == smoke_assets.PARTICLE_MATERIAL, "sparks have no material")
+    count = len(cloud.attributes["position"].data)
+
+    pyro_tools.modifier_input(modifier, "Preset").value = "Debris"
+    bpy.context.view_layer.update()
+    check(value("Display As") == "Icosphere", "the Debris preset was not loaded")
+    for frame in range(1, 6):
+        bpy.context.scene.frame_set(frame)
+    geometry = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).evaluated_geometry()
+    balls = [ref for ref in geometry.instance_references() if ref.mesh is not None]
+    print(f"  Sparks: {count} points; Debris: {len(balls)} instanced meshes")
+    check(balls and smoke_assets.PARTICLE_MATERIAL in [m.name for m in balls[0].mesh.materials
+                                                        if m is not None],
+          "Debris does not instance icospheres with the particle material")
+
+    obj, modifier = particle_object(**{"Rate": 30000.0, "Lifetime": 2.0,
+                                       "Lifetime Variation": 0.0, "Turbulence": 1.0})
+    start = time.perf_counter()
+    points = run_particles(obj, 60)
+    seconds = (time.perf_counter() - start) / 60
+    print(f"  {len(points['age'])} particles after 60 frames, {seconds * 1000:.1f} ms per frame "
+          f"(including reading them back)")
+    check(len(points["age"]) > 45000, "too few particles for the speed test")
+    check(seconds < 0.25, "stepping the particles is too slow")
+
 
 TESTS = [
     test_assets_install,
@@ -696,6 +955,11 @@ TESTS = [
     test_emitters_collection_and_plain_smoke,
     test_turbulence_layers_chain_in_order,
     test_speed_settings,
+    test_particles_fall_under_gravity,
+    test_particles_inherit_velocity,
+    test_particles_die_after_lifetime,
+    test_particles_follow_smoke,
+    test_particle_presets_and_speed,
 ]
 
 

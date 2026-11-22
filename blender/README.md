@@ -83,7 +83,8 @@ Trail, Large Plume (particles), or Custom.
   `Trail Push` of their velocity. Trails add to any emit type; Emit Type **Trails** emits
   trails only. `Show Paths` draws each trail's whole flight as a line, to aim them.
 - **Volume** and **Surface** fill the mesh or cover its surface with points `Point Spacing`
-  apart; **Particles** runs a particle simulation off the surface.
+  apart; **Particles** runs a particle simulation off the surface that emits smoke (for
+  sparks or debris themselves, use the Pyro Particles modifier below).
 - **Velocity**: `Initial Velocity`, `Source` (share of the emitter's own motion), `Normal` and
   `Velocity`. Velocities are world-oriented.
 
@@ -108,7 +109,33 @@ Explosion, Large Plume, or Custom.
   the shown density first, and `Flame In Solid View` adds the flame as a second, orange volume
   there (viewport only, and with no volume shader, so it never renders).
 
-**Presets fill in the panel.** Choosing a Preset on either modifier copies that preset's values
+**Add Modifier > Physics > Pyro Particles** is a particle simulation of its own, for sparks,
+embers and debris (presets Sparks, Embers, Debris, or Custom):
+
+- **Emission**: `Rate` particles per second from `Start Frame` to `End Frame`, from the mesh's
+  `Surface` or `Volume` (`Emit From`), or, with `From Pyro Points` and the modifier after a
+  Pyro Emitter, from random Pyro Emitter points inside their puffs, as the Pyro Simulation
+  gathers them. Each lives `Lifetime` seconds (less by up to `Lifetime Variation`); `Seed`.
+- **Velocity**: `Inherit Velocity` × the source's velocity (each vertex's world motion since
+  the previous step, or the pyro points' `velocity`; the object's motion where they carry
+  none), plus `Normal Speed` out of the surface, random `Spread` and a `Velocity` vector. New
+  particles start at a random moment within the step, so a moving emitter leaves no gaps.
+- **Forces**, stepped in a Simulation Zone in world space: `Gravity` (a vector), `Drag`,
+  `Turbulence` (4D noise of `Turbulence Scale` changing at `Turbulence Speed`) and `Follow
+  Smoke`, which pulls each particle toward the `velocity` grid of the `Smoke Object`'s Pyro
+  Simulation (empty: this object's own smoke, when a Pyro Simulation comes before it; with no
+  velocity grid it does nothing). `Ground` bounces them off the plane at `Ground Height` with
+  `Bounciness` and `Friction`.
+- **Look**: points with `radius` (`Size`, less by up to `Size Variation`, shrinking to `End
+  Size` of it over the life), `age`, `life`, `id`, world-oriented `velocity`, `color` and
+  `glow` (`Glow` fading by `Glow Fade`); `Display As` Points, an Icosphere or the `Instance
+  Object` (scaled by the radius, tumbling at `Spin`). The default material, Pyro Particle,
+  takes its colour from `color` and its emission from `glow`, on points and instances alike.
+  Everything else on the object (pyro points for a Pyro Simulation after it, smoke, curves)
+  passes through. About 50,000 particles step in roughly 20 ms per frame on four cores. The
+  Pyro tab's Bake also bakes Pyro Particles.
+
+**Presets fill in the panel.** Choosing a Preset on any of the modifiers copies that preset's values
 into the modifier's own settings, so every preset shows the same panels with its numbers, and
 anything changed afterwards is used. Custom leaves the values as they are. The presets are
 stored on the modifier's node group; `pyro_tools.py` loads them when the menu changes.
@@ -157,7 +184,7 @@ in one pass, the Pyro Emitter builds only the bursts that are live, and emitters
 points once their bursts and trails are over.
 
 Inside, each modifier is one row of blocks passing one Settings bundle; every block is in the node
-editor's **Add > Pyro** menu: Pyro Emitter Preset, Pyro Burst, Pyro Fill, Pyro Particles,
+editor's **Add > Pyro** menu: Pyro Emitter Preset, Pyro Burst, Pyro Fill, Pyro Particle Source,
 Pyro Preset, Pyro Gather, Pyro Domain, Pyro Colliders, Pyro Solver, Pyro Display, Pyro Point
 Source, Pyro Collider and Turbulence Layer.
 
@@ -165,7 +192,10 @@ Source, Pyro Collider and Turbulence Layer.
 emitter's trail, a collider holding smoke back, a setting changed mid-simulation, the Campfire's
 flame, the Explosion's spread, the burst's shape (spikes, outward motion, growing fast then
 slower, stopping after its duration), an emitter moving 1.5 m/s giving its points exactly that,
-an Emitters collection, plain smoke from a mesh without emitters, and Turbulence Layer chains:
+an Emitters collection, plain smoke from a mesh without emitters, Turbulence Layer chains, and
+Pyro Particles (falling under gravity and bouncing, inheriting a moving emitter's and pyro
+points' velocity, dying after their lifetime while shrinking and fading, following a wind
+volume and a Pyro Simulation's smoke, the presets, and 50k particles per frame):
 
 ```sh
 blender -b --factory-startup --python blender/tests/smoke_modifier_tests.py

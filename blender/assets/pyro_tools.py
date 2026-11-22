@@ -22,21 +22,26 @@ from bpy.app.handlers import persistent
 
 SIMULATION = "Pyro Simulation"
 EMITTER = "Pyro Emitter"
+PARTICLES = "Pyro Particles"
 BAKE_FOLDER = "//pyro_bake"
 PRESET_TABLE = "pyro_presets"  # On a modifier's node group: its presets, as JSON.
 APPLIED = "pyro_preset_applied"  # On an object: the preset last loaded into each modifier.
 
 
 def pyro_modifiers(obj):
-    """The object's Pyro Emitter and Pyro Simulation modifiers."""
+    """The object's Pyro Emitter, Pyro Simulation and Pyro Particles modifiers."""
     return [modifier for modifier in getattr(obj, "modifiers", ())
             if modifier.type == "NODES" and modifier.node_group is not None
-            and modifier.node_group.name.split(".")[0] in (SIMULATION, EMITTER)]
+            and modifier.node_group.name.split(".")[0] in (SIMULATION, EMITTER, PARTICLES)]
+
+
+def simulating(modifier):
+    """A Pyro Simulation or Pyro Particles modifier: one with a simulation to bake."""
+    return modifier.node_group.name.split(".")[0] in (SIMULATION, PARTICLES)
 
 
 def simulations(objects):
-    return [obj for obj in objects
-            if any(m.node_group.name.split(".")[0] == SIMULATION for m in pyro_modifiers(obj))]
+    return [obj for obj in objects if any(simulating(m) for m in pyro_modifiers(obj))]
 
 
 def bake_folder(obj, modifier):
@@ -78,12 +83,14 @@ def bake_progress(obj, modifier):
 
 def bake_state(obj, scene):
     """(frames wanted, frames written, last frame written, baking, minutes left) of an object's
-    Pyro Simulation bake; baking means frames are still being written."""
+    Pyro Simulation (or else Pyro Particles) bake; baking means frames are still being
+    written."""
     wanted = scene.frame_end - scene.frame_start + 1
     done, last, per_frame, idle = 0, None, None, None
-    for modifier in pyro_modifiers(obj):
-        if modifier.node_group.name.split(".")[0] == SIMULATION:
-            done, last, per_frame, idle = bake_progress(obj, modifier)
+    baked = [m for m in pyro_modifiers(obj) if simulating(m)]
+    baked.sort(key=lambda m: m.node_group.name.split(".")[0] != SIMULATION)
+    if baked:
+        done, last, per_frame, idle = bake_progress(obj, baked[0])
     # A bake that stopped writing for much longer than a frame takes has ended: Blender tells
     # scripts nothing about its bake jobs, and after Esc it keeps the frames so far as the bake.
     baking = (obj.name in _baking and done < wanted and idle is not None
@@ -157,8 +164,8 @@ def load_changed_presets(scene, depsgraph):
 
 
 class PYRO_OT_bake(bpy.types.Operator):
-    """Bake the Pyro simulation of the selected objects over the scene's frame range, to a
-    pyro_bake folder next to the .blend file. Playback then reads the bake"""
+    """Bake the Pyro simulations and particles of the selected objects over the scene's frame
+    range, to a pyro_bake folder next to the .blend file. Playback then reads the bake"""
 
     bl_idname = "pyro.bake"
     bl_label = "Bake Pyro"
@@ -247,7 +254,7 @@ class VIEW3D_PT_pyro(bpy.types.Panel):
         box.label(text="Bake", icon="FILE_CACHE")
         selected = simulations(context.selected_objects)
         if not selected:
-            box.label(text="Select objects with a Pyro Simulation")
+            box.label(text="Select objects with a Pyro Simulation or Particles")
         else:
             box.label(text=", ".join(obj.name for obj in selected[:3])
                       + (" ..." if len(selected) > 3 else ""))

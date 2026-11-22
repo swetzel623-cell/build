@@ -586,6 +586,21 @@ def test_bake_from_the_pyro_tab():
     check(result == {"FINISHED"} and baked_files, "nothing was baked")
     check(abs(baked.top - live.top) < 1e-4, "the bake does not match the simulation")
     check(abs(still.top - baked.top) < 1e-4, "playback does not read the bake")
+    wanted, done, last, baking, _left = pyro_tools.bake_state(emitter, scene)
+    print(f"  Pyro tab: {done} of {wanted} frames baked, last {last}, baking {baking}")
+    check((wanted, done, last, baking) == (8, 8, 8, False), "the Pyro tab miscounts the bake")
+    # A bake stopped with Esc leaves its first frames only; the Pyro tab must say so once the
+    # bake has ended (here at once: in the background the bake ran to completion above).
+    pyro_tools._baking.clear()
+    meta = [os.path.join(root, name)
+            for root, _dirs, files in os.walk(os.path.join(folder, "pyro_bake"))
+            for name in files if root.endswith("meta") and "Pyro" in root]
+    for path in meta:
+        if int(os.path.basename(path).split("_")[0]) > 3:
+            os.remove(path)
+    wanted, done, last, baking, _left = pyro_tools.bake_state(emitter, scene)
+    print(f"  after a simulated Esc: {done} of {wanted} frames, last {last}")
+    check((done, last, baking) == (3, 3, False), "a stopped bake is not reported")
     check(bpy.ops.pyro.delete_bake() == {"FINISHED"}, "Delete Bake failed")
     again = run_until(emitter, 8)
     print(f"  after Delete Bake, with the new voxel size: smoke top {again.top:.3f}")

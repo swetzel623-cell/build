@@ -14,6 +14,8 @@ Blender; no add-on needs enabling.
 from __future__ import annotations
 
 import json
+import os
+import time
 
 import bpy
 from bpy.app.handlers import persistent
@@ -39,6 +41,73 @@ def simulations(objects):
 
 def bake_folder(obj, modifier):
     return f"{BAKE_FOLDER}/{bpy.path.clean_name(obj.name)}_{bpy.path.clean_name(modifier.name)}"
+
+
+def bake_progress(obj, modifier):
+    """Frames of a modifier's disk bake: (frames written, last frame written, seconds per frame
+    or None, seconds since the last frame was written or None). Blender writes one meta file per
+    frame and per baked zone; a frame counts once every zone has it."""
+    root = bpy.path.abspath(modifier.bake_directory or bake_folder(obj, modifier))
+    counts = []
+    times = []
+    last = None
+    try:
+        zones = [entry.path for entry in os.scandir(root) if entry.is_dir()]
+    except OSError:
+        return 0, None, None, None
+    for zone in zones:
+        meta = os.path.join(zone, "meta")
+        try:
+            files = [entry for entry in os.scandir(meta) if entry.name.endswith(".json")]
+        except OSError:
+            files = []
+        counts.append(len(files))
+        for entry in files:
+            try:
+                frame = int(entry.name.split("_")[0])
+            except ValueError:
+                continue
+            last = frame if last is None else max(last, frame)
+            times.append(entry.stat().st_mtime)
+    done = min(counts) if counts else 0
+    if len(times) < 2:
+        return done, last, None, (time.time() - max(times)) if times else None
+    per_frame = (max(times) - min(times)) / max(1, done - 1)
+    return done, last, per_frame, time.time() - max(times)
+
+
+def bake_state(obj, scene):
+    """(frames wanted, frames written, last frame written, baking, minutes left) of an object's
+    Pyro Simulation bake; baking means frames are still being written."""
+    wanted = scene.frame_end - scene.frame_start + 1
+    done, last, per_frame, idle = 0, None, None, None
+    for modifier in pyro_modifiers(obj):
+        if modifier.node_group.name.split(".")[0] == SIMULATION:
+            done, last, per_frame, idle = bake_progress(obj, modifier)
+    # A bake that stopped writing for much longer than a frame takes has ended: Blender tells
+    # scripts nothing about its bake jobs, and after Esc it keeps the frames so far as the bake.
+    baking = (obj.name in _baking and done < wanted and idle is not None
+              and idle < max(30.0, 3.0 * (per_frame or 0.0)))
+    left = per_frame * (wanted - done) / 60.0 if baking and per_frame else None
+    return wanted, done, last, baking, left
+
+
+_baking = set()  # Names of objects whose bake this session started.
+
+
+def redraw_while_baking():
+    """Timer: redraw the Pyro tab while a bake writes frames, so its progress updates."""
+    scene = bpy.context.scene
+    active = [name for name in _baking
+              if name in scene.objects and bake_state(scene.objects[name], scene)[3]]
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    if not active:
+        _baking.clear()
+        return None
+    return 1.0
 
 
 def preset_table(group):
@@ -110,7 +179,10 @@ class PYRO_OT_bake(bpy.types.Operator):
                 modifier.bake_directory = bake_folder(obj, modifier)
         context.scene.frame_set(context.scene.frame_start)
         if context.window is not None:
-            # Runs as a job with a progress bar; Esc stops it.
+            # Runs as a job with a progress bar; Esc stops it. The Pyro tab follows its frames.
+            _baking.update(obj.name for obj in simulations(context.selected_objects))
+            if not bpy.app.timers.is_registered(redraw_while_baking):
+                bpy.app.timers.register(redraw_while_baking, first_interval=2.0)
             return bpy.ops.object.simulation_nodes_cache_bake("INVOKE_DEFAULT", selected=True)
         return bpy.ops.object.simulation_nodes_cache_bake(selected=True)
 
@@ -128,6 +200,7 @@ class PYRO_OT_delete_bake(bpy.types.Operator):
         return bool(simulations(context.selected_objects))
 
     def execute(self, context):
+        _baking.difference_update(obj.name for obj in simulations(context.selected_objects))
         result = bpy.ops.object.simulation_nodes_cache_delete(selected=True)
         context.scene.frame_set(context.scene.frame_start)
         return result
@@ -189,6 +262,22 @@ class VIEW3D_PT_pyro(bpy.types.Panel):
         row.scale_y = 1.4
         row.operator(PYRO_OT_bake.bl_idname, icon="RENDER_ANIMATION")
         row.operator(PYRO_OT_delete_bake.bl_idname, icon="TRASH")
+        for obj in selected[:3]:
+            wanted, done, last, baking, left = bake_state(obj, scene)
+            if baking:
+                col = box.column(align=True)
+                col.label(text=f"{obj.name}: baking, {done} of {wanted} frames"
+                          + (f", about {left:.0f} min left" if left is not None else ""),
+                          icon="TIME")
+                col.label(text="Esc stops it; the frames so far stay as the bake.")
+            elif done and done < wanted:
+                col = box.column(align=True)
+                col.alert = True
+                col.label(text=f"{obj.name}: only {done} of {wanted} frames baked", icon="ERROR")
+                col.label(text=f"The bake was stopped: playback ends at frame {last}.")
+                col.label(text="Delete Bake, then Bake again for every frame.")
+            elif done:
+                box.label(text=f"{obj.name}: all {done} frames baked", icon="CHECKMARK")
         col = box.column(align=True)
         col.label(text="Happy with it? Bake, then play or render.")
         col.label(text="To change settings, delete the bake first.")
@@ -214,6 +303,8 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(redraw_while_baking):
+        bpy.app.timers.unregister(redraw_while_baking)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
     handlers = bpy.app.handlers.depsgraph_update_post

@@ -119,7 +119,10 @@ switches the view to Material Preview with sharper volumes and shadowed smoke. O
 looks right, select its object, save the file and press **Bake Pyro**: every Pyro simulation
 zone of the selected objects is baked over the scene's frame range into a `pyro_bake` folder
 next to the file (a job with a progress bar; Esc stops it), and playback and renders read the
-bake. **Delete Bake** lets the simulation run again with new settings. The modifier's own Manage
+bake. While it bakes, the tab counts the frames written and estimates the time left. Esc stops
+the bake, and Blender then keeps the frames so far as the whole bake (its progress bar still
+ends at 100%): the tab says how many of the frames were baked and where playback ends. **Delete
+Bake** lets the simulation run again with new settings. The modifier's own Manage
 > Bake panel does the same per modifier.
 
 **Memory and speed.** Blender keeps every simulated frame in memory, and in this Blender a disk

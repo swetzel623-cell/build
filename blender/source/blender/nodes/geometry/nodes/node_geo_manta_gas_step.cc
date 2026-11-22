@@ -1745,6 +1745,17 @@ static void exec_sparse(GeoNodeExecParams &params,
             }
           }
         }
+        if (std::getenv("MANTA_GAS_DEBUG")) {
+          std::fprintf(stderr,
+                       "gas step: input %lld, slot %lld, continued %d, velocity %d, "
+                       "staggered %d, density %d\n",
+                       (long long)input_id,
+                       (long long)slot->state_id,
+                       int(continued),
+                       int(grids.velocity != nullptr),
+                       int(staggered),
+                       int(grids.density != nullptr));
+        }
         /* Until this evaluation finishes, the slot holds no state anyone may continue. */
         slot->state_id = 0;
         sparse::State fresh;

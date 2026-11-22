@@ -1969,8 +1969,9 @@ def build_display(materials):
     # Only the shown copy changes; the simulation keeps its own state. Density first.
     thickness = b.math("MULTIPLY", inp["Smoke Density"],
                        switch(b, "FLOAT", viewport, 1.0, inp["Viewport Density"]))
-    shown = put_grid(b, None, "density",
-                     b.math("MULTIPLY", get_grid(b, state, "density"), thickness))
+    # A bake may leave the density out (Pyro Bake Prep): then the grids below start the volume.
+    shown = switch(b, "GEOMETRY", has_grid(b, state, "density"), None, put_grid(
+        b, None, "density", b.math("MULTIPLY", get_grid(b, state, "density"), thickness)))
     has_flame = None
     for name, kind in DISPLAY_GRIDS:
         present = has_grid(b, state, name)
@@ -2026,6 +2027,108 @@ def build_display(materials):
     return tree
 
 
+# What a bake keeps: (grid, kind, modifier input, kept by default, description). Pressure is
+# never kept: nothing reads it after the step that made it.
+BAKE_GRIDS = (
+    ("density", "FLOAT", "Density", True, "The smoke. Renders and every view show it"),
+    ("flame", "FLOAT", "Flame", True, "The fire. Renders show it as the flames' colour and glow"),
+    ("temperature", "FLOAT", "Temperature", False,
+     "The heat. The Pyro material does not use it; keep it for a shader of your own that does "
+     "(blackbody)"),
+    ("fuel", "FLOAT", "Fuel", False, "Fuel not burnt yet. Nothing renders it"),
+    ("velocity", "VECTOR", "Velocity", False,
+     "For motion blur of the smoke in Cycles. Kept only within two voxels of the smoke and "
+     "flames that are kept. It is the largest grid: about four times the size of the rest"),
+)
+DISCARD_FAINT_SMOKE = 1.0e-4
+BAKE_PREP_INPUT = "Baking"  # Hidden modifier input: on while the Pyro Bake buttons bake.
+
+
+def discard_where(b, grid, reference, below, kind="FLOAT"):
+    """`grid` without its voxels where `reference` (a float grid on the same voxels) is below
+    `below`: they become inactive and zero, and empty blocks are dropped, so a bake leaves them
+    out. Inactive voxels must hold the background value, or the file keeps them."""
+    off = b.new("GeometryNodeGridDeactivateVoxels", data_type=kind)
+    b.link(grid, off.inputs["Grid"])
+    index = b.new("GeometryNodeInputVoxelIndex")
+    sample = b.new("GeometryNodeSampleGridIndex", data_type="FLOAT")
+    b.link(reference, sample.inputs["Grid"])
+    for axis in "XYZ":
+        b.link(index.outputs[axis], sample.inputs[axis])
+    less = b.new("FunctionNodeCompare", data_type="FLOAT", operation="LESS_THAN")
+    b.link(sample.outputs[0], less.inputs[0])
+    b.set(less.inputs[1], below)
+    b.link(less.outputs[0], off.inputs["Selection"])
+    off.inputs["Set Background Value"].default_value = True
+    prune = b.new("GeometryNodeGridPrune", data_type=kind)
+    b.link(off.outputs[0], prune.inputs["Grid"])
+    prune.inputs["Mode"].default_value = "Inactive"
+    return prune.outputs[0]
+
+
+def build_bake_prep():
+    tree = new_group(
+        "Pyro Bake Prep",
+        "Keep only the chosen grids of a simulation state, without its faintest smoke, before "
+        "a Bake node: the bake then holds what renders need and is many times smaller")
+    socket(tree, "State", "NodeSocketGeometry")
+    for _grid, _kind, name, keep, description in BAKE_GRIDS:
+        socket(tree, name, "NodeSocketBool", default=keep, description=description)
+    socket(tree, "Discard Faint Smoke", "NodeSocketFloat", default=DISCARD_FAINT_SMOKE,
+           minimum=0.0, description="Smoke and flame thinner than this are left out (and the "
+                                    "velocity around them). 0.0001 cannot be seen; 0 keeps all")
+    socket(tree, "State", "NodeSocketGeometry", in_out="OUTPUT")
+    b = Builder(tree)
+    group_in = b.new("NodeGroupInput")
+    group_out = b.new("NodeGroupOutput")
+    inp = group_in.outputs
+    source = inp["State"]
+    below = inp["Discard Faint Smoke"]
+
+    def without(volume, name, kind):
+        get = b.new("GeometryNodeGetNamedGrid", data_type=kind)
+        b.link(volume, get.inputs["Volume"])
+        get.inputs["Name"].default_value = name
+        get.inputs["Remove"].default_value = True
+        return get.outputs["Volume"]
+
+    density = get_grid(b, source, "density")
+    flame = get_grid(b, source, "flame")
+    kept = {"density": discard_where(b, density, density, below),
+            "flame": discard_where(b, flame, flame, below)}
+    # Velocity where kept smoke or flame is, or two voxels from it (motion blur reaches a
+    # little past the smoke): their voxels, grown by two, as a grid of ones to sample.
+    smoke = b.new("GeometryNodeGridTopologyBoolean", data_type="FLOAT")
+    smoke.inputs["Operation"].default_value = "Union"
+    b.link(kept["density"], smoke.inputs["Grid 1"])
+    b.link(kept["flame"], smoke.inputs["Grid 2"])
+    grow = b.new("GeometryNodeGridDilateAndErode", data_type="FLOAT")
+    b.link(smoke.outputs[0], grow.inputs["Grid"])
+    grow.inputs["Connectivity"].default_value = "Vertex"
+    grow.inputs["Steps"].default_value = 2
+    near = b.new("GeometryNodeFieldToGrid")
+    near.data_type = "FLOAT"
+    near.grid_items.new("FLOAT", "Near")
+    b.link(grow.outputs[0], near.inputs["Topology"])
+    near.inputs["Near"].default_value = 1.0
+    kept["velocity"] = discard_where(b, get_grid(b, source, "velocity", "VECTOR"),
+                                     near.outputs["Near"], 0.5, "VECTOR")
+
+    state = without(source, "pressure", "FLOAT")
+    for grid, kind, name, _keep, _description in BAKE_GRIDS:
+        dropped = without(state, grid, kind)
+        if grid in kept:
+            # Replaced by its trimmed copy, if the state has it at all.
+            trimmed = put_grid(b, dropped, grid, kept[grid], kind)
+            kept_grid = switch(b, "GEOMETRY", has_grid(b, source, grid), state, trimmed)
+        else:
+            kept_grid = state
+        state = switch(b, "GEOMETRY", inp[name], dropped, kept_grid)
+    b.link(state, group_out.inputs["State"])
+    arrange(tree)
+    return tree
+
+
 def build_simulation_modifier(blocks, materials):
     tree = new_group(
         MODIFIER,
@@ -2050,6 +2153,8 @@ def build_simulation_modifier(blocks, materials):
         ("Speed", SPEED_SETTINGS),
         ("Display", ["Show Mesh", "Smoke Density", "Viewport Density", "Flame Brightness",
                      "Flame In Solid View"]),
+        ("Bake", [name for _grid, _kind, name, _keep, _text in BAKE_GRIDS]
+         + ["Discard Faint Smoke"]),
     )
     extra = {
         "Voxel Size": ("NodeSocketFloat", 0.05,
@@ -2072,8 +2177,21 @@ def build_simulation_modifier(blocks, materials):
                                 "Show the flame in orange in Solid view, where a volume shows "
                                 "only grey smoke. Flames glow in Material Preview and Rendered "
                                 "view; this orange copy never renders"),
+        **{name: ("NodeSocketBool", keep, "Keep it in the bake. " + text)
+           for _grid, _kind, name, keep, text in BAKE_GRIDS},
+        "Discard Faint Smoke": ("NodeSocketFloat", DISCARD_FAINT_SMOKE,
+                                "Leave smoke and flame thinner than this out of the bake (and "
+                                "the velocity around them). 0.0001 cannot be seen and makes the "
+                                "bake several times smaller; 0 keeps all"),
     }
     copy_panels(tree, panels, preset_inputs, extra)
+    input_item(tree, "Discard Faint Smoke").min_value = 0.0
+    # Set by the Pyro Bake buttons while they bake: only then does the state pass through Pyro
+    # Bake Prep, so the unbaked simulation looks and evaluates exactly as without it.
+    baking = socket(tree, BAKE_PREP_INPUT, "NodeSocketBool", default=False,
+                    description="On while the Pyro tab's Bake bakes: the bake then keeps only "
+                                "the grids chosen in the Bake panel")
+    baking.hide_in_modifier = True
     input_item(tree, "Preset").description = (
         "Fills in the settings below with a preset's values, which you can then change. "
         "Custom leaves them as they are")
@@ -2136,7 +2254,17 @@ def build_simulation_modifier(blocks, materials):
     b.link(sim_in.outputs["Domain Min"], sim_out.inputs["Domain Min"])
     b.link(colliders.outputs["Geometry"], sim_out.inputs["Previous Colliders"])
 
-    display = block("Pyro Display", State=sim_out.outputs["Geometry"], Mesh=inp["Geometry"],
+    # What is baked: the simulation, trimmed to the chosen grids while the Pyro Bake buttons
+    # bake. Once baked, the Bake node plays the bake and nothing before it is evaluated.
+    prep = block("Pyro Bake Prep", State=sim_out.outputs["Geometry"],
+                 Discard_Faint_Smoke=inp["Discard Faint Smoke"])
+    for _grid, _kind, name, _keep, _text in BAKE_GRIDS:
+        b.link(inp[name], prep.inputs[name])
+    bake = b.new("GeometryNodeBake")
+    bake.bake_items.new("GEOMETRY", "State")
+    b.link(switch(b, "GEOMETRY", inp[BAKE_PREP_INPUT], sim_out.outputs["Geometry"],
+                  prep.outputs["State"]), bake.inputs["State"])
+    display = block("Pyro Display", State=bake.outputs["State"], Mesh=inp["Geometry"],
                     To_World=self_info.outputs["Transform"], Show_Mesh=inp["Show Mesh"],
                     Smoke_Density=inp["Smoke Density"], Viewport_Density=inp["Viewport Density"],
                     Flame_Brightness=inp["Flame Brightness"],
@@ -2151,8 +2279,8 @@ def build_simulation_modifier(blocks, materials):
 
 BLOCK_NAMES = ("Pyro Emitter Preset", "Pyro Burst", "Pyro Trails", "Pyro Fill",
                "Pyro Particles", "Pyro Preset", "Pyro Gather", "Pyro Domain", "Pyro Colliders",
-               "Pyro Solver", "Pyro Display", "Pyro Point Source", "Pyro Collider",
-               "Turbulence Layer")
+               "Pyro Solver", "Pyro Display", "Pyro Bake Prep", "Pyro Point Source",
+               "Pyro Collider", "Turbulence Layer")
 MODIFIER_NAMES = (EMITTER_MODIFIER, MODIFIER)
 
 
@@ -2176,6 +2304,7 @@ def build_assets(mark=True):
         "Pyro Colliders": build_colliders(collider),
         "Pyro Solver": build_solver(),
         "Pyro Display": build_display(material),
+        "Pyro Bake Prep": build_bake_prep(),
         "Pyro Point Source": build_point_source(),
     }
     emitter = build_emitter_modifier(blocks)

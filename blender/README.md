@@ -116,14 +116,32 @@ stored on the modifier's node group; `pyro_tools.py` loads them when the menu ch
 **Viewing and baking: the Pyro tab.** The 3D viewport's sidebar (N) has a **Pyro** tab, which
 `smoke_assets.py` installs into `scripts/startup` (it also loads the presets). **Show Flames**
 switches the view to Material Preview with sharper volumes and shadowed smoke. Once a simulation
-looks right, select its object, save the file and press **Bake Pyro**: every Pyro simulation
-zone of the selected objects is baked over the scene's frame range into a `pyro_bake` folder
-next to the file (a job with a progress bar; Esc stops it), and playback and renders read the
-bake. While it bakes, the tab counts the frames written and estimates the time left. Esc stops
-the bake, and Blender then keeps the frames so far as the whole bake (its progress bar still
-ends at 100%): the tab says how many of the frames were baked and where playback ends. **Delete
-Bake** lets the simulation run again with new settings. The modifier's own Manage
-> Bake panel does the same per modifier.
+looks right, select its object, save the file and press **Bake Pyro**: the Pyro Simulation's
+Bake node (between the simulation and Pyro Display) is baked over the scene's frame range into a
+`pyro_bake` folder next to the file (a job with a progress bar; Esc stops it; several selected
+objects bake one after another), and playback and renders read the bake. While it bakes, the
+tab counts the frames written and estimates the time left. Esc stops the bake, and Blender then
+keeps the frames so far as the whole bake (its progress bar still ends at 100%): the tab says
+how many of the frames were baked and where playback ends. **Delete Bake** lets the simulation
+run again with new settings.
+
+**What a bake keeps: the modifier's Bake panel.** One checkbox per grid: **Density** and
+**Flame** (on; all the Pyro material renders), **Temperature** and **Fuel** (off; nothing
+renders them), **Velocity** (off; Cycles motion blur of the smoke, kept only within two voxels
+of the kept smoke and flame). **Discard Faint Smoke** (0.0001; 0 keeps all) leaves out smoke
+and flame thinner than that, which cannot be seen. Pressure is never kept. The grids pass
+through the **Pyro Bake Prep** group only while the Pyro buttons bake (a hidden `Baking` input),
+so the unbaked simulation looks and evaluates exactly as before; files stay 16-bit. On a
+10-frame campfire test, density + flame with faint smoke discarded is 11% of a bake of every
+grid (208 kB vs 1.87 MB); on a 40-frame explosion the same recipe took 66 MB to 3.7 MB.
+Change the choice before baking: a baked Bake node plays its bake whatever is set.
+
+**Baking from the modifier tab.** Under the modifiers, the Properties editor's Modifier tab
+shows a **Pyro Bake** box for the active object's Pyro Simulation, with the frame range, Bake,
+Delete Bake and the same progress (Blender's own Manage > Bake panel only sets the bake folder,
+and has no Bake button). Blender's own Bake button on the Bake node (Node Editor sidebar,
+Node tab) also bakes the frame range, but keeps every grid: use the Pyro buttons to get the
+chosen grids.
 
 **Memory and speed.** Blender keeps every simulated frame in memory, and in this Blender a disk
 bake does not change that: playing a bake loads each frame and keeps it. A frame takes about
@@ -158,8 +176,8 @@ points once their bursts and trails are over.
 
 Inside, each modifier is one row of blocks passing one Settings bundle; every block is in the node
 editor's **Add > Pyro** menu: Pyro Emitter Preset, Pyro Burst, Pyro Fill, Pyro Particles,
-Pyro Preset, Pyro Gather, Pyro Domain, Pyro Colliders, Pyro Solver, Pyro Display, Pyro Point
-Source, Pyro Collider and Turbulence Layer.
+Pyro Preset, Pyro Gather, Pyro Domain, Pyro Colliders, Pyro Solver, Pyro Display, Pyro Bake
+Prep, Pyro Point Source, Pyro Collider and Turbulence Layer.
 
 `blender/tests/smoke_modifier_tests.py` checks the installed assets, smoke rising, a moving
 emitter's trail, a collider holding smoke back, a setting changed mid-simulation, the Campfire's

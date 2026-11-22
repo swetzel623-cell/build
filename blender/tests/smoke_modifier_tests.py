@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import shutil
 import sys
 import traceback
 
@@ -605,6 +606,137 @@ def test_bake_from_the_pyro_tab():
     again = run_until(emitter, 8)
     print(f"  after Delete Bake, with the new voxel size: smoke top {again.top:.3f}")
     check(abs(again.top - baked.top) > 1e-4, "Delete Bake did not bring the simulation back")
+    check(not os.path.exists(os.path.join(folder, "pyro_bake", "Emitter_Pyro")),
+          "Delete Bake left the bake's files")
+
+
+_baked_reads = [0]
+
+
+def baked_frames(folder):
+    """{frame: (grid names, bytes)} of the .vdb files a Pyro bake wrote under `folder`."""
+    frames = {}
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            if not name.endswith(".vdb"):
+                continue
+            path = os.path.join(root, name)
+            # Read from a copy under a new name: Blender keeps the grids of a file it read.
+            _baked_reads[0] += 1
+            copy = os.path.join(bpy.app.tempdir, f"baked_{_baked_reads[0]}.vdb")
+            shutil.copyfile(path, copy)
+            volume = bpy.data.volumes.new("baked")
+            volume.filepath = copy
+            volume.grids.load()
+            grids = sorted(grid.name for grid in volume.grids)
+            bpy.data.volumes.remove(volume)
+            frame = int(name.split("_")[0])
+            names, size = frames.get(frame, ((), 0))
+            frames[frame] = (tuple(sorted(set(names) | set(grids))),
+                             size + os.path.getsize(path))
+    return frames
+
+
+def test_bake_keeps_chosen_grids():
+    """The modifier's Bake panel chooses the grids a bake keeps: the baked frames hold exactly
+    those, without faint smoke, and are much smaller than a bake of everything; the unbaked
+    simulation is unchanged by the choice, playback reads the bake, and Delete Bake brings the
+    simulation back."""
+    reset()
+    emitter, modifier = smoke_emitter(probe=("density", 0.02), emitter={"Preset": "Campfire"},
+                                      **{"Voxel Size": 0.0625, "Preset": "Fire"})
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 10
+    folder = os.path.join(bpy.app.tempdir, "pyro_bake_grids")
+    os.makedirs(folder, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "grids.blend"))
+    emitter = bpy.data.objects[emitter.name]
+    modifier = emitter.modifiers["Pyro"]
+    live = run_until(emitter, 10)
+    print(f"  live grids {live.grids}, smoke top {live.top:.3f}")
+    check("flame" in live.grids and "temperature" in live.grids, "the fire has no flame")
+    bake_root = os.path.join(folder, "pyro_bake")
+
+    def bake(**choice):
+        for name, value in choice.items():
+            set_input(modifier, name, value)
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = emitter
+        # From the modifier tab: the active object.
+        result = bpy.ops.pyro.bake(active_only=True)
+        check(result == {"FINISHED"}, f"the bake failed: {result}")
+        frames = baked_frames(bake_root)
+        return frames, sum(size for _names, size in frames.values())
+
+    everything = {"Density": True, "Flame": True, "Temperature": True, "Fuel": True,
+                  "Velocity": True, "Discard Faint Smoke": 0.0}
+    full, full_size = bake(**everything)
+    print(f"  everything: {len(full)} frames, {full_size / 1e3:.1f} kB, grids "
+          f"{full[max(full)][0]}")
+    # Frame 1 has no smoke yet, so no grid file.
+    check(sorted(full) == list(range(2, 11)), f"frames with grids: {sorted(full)}")
+    check(full[10][0] == ("density", "flame", "fuel", "temperature", "velocity"),
+          f"a bake of everything holds {full[10][0]}")
+    check(bpy.ops.pyro.delete_bake(active_only=True) == {"FINISHED"}, "Delete Bake failed")
+    check(not baked_frames(bake_root), "Delete Bake left frames")
+
+    # The defaults: density and flame, without smoke thinner than 1e-4.
+    chosen = {name: smoke_assets.input_item(modifier.node_group, name).default_value
+              for name in everything}
+    check(math.isclose(chosen.pop("Discard Faint Smoke"), 1e-4, rel_tol=1e-5)
+          and chosen == {"Density": True, "Flame": True, "Temperature": False, "Fuel": False,
+                         "Velocity": False}, f"unexpected defaults {chosen}")
+    chosen["Discard Faint Smoke"] = smoke_assets.DISCARD_FAINT_SMOKE
+    for name, value in chosen.items():
+        set_input(modifier, name, value)
+    unbaked = run_until(emitter, 10)
+    print(f"  unbaked with the defaults: grids {unbaked.grids}, smoke top {unbaked.top:.3f}")
+    check(unbaked.grids == live.grids and abs(unbaked.top - live.top) < 1e-6,
+          "the Bake panel changed the unbaked simulation")
+    lean, lean_size = bake(**chosen)
+    print(f"  density + flame, faint smoke discarded: {lean_size / 1e3:.1f} kB "
+          f"({lean_size / full_size:.1%} of everything), grids {lean[10][0]}")
+    check(all(names in (("density", "flame"), ("density",)) for names, _ in lean.values()),
+          f"the bake holds other grids: {sorted(set(n for v in lean.values() for n in v[0]))}")
+    check(lean[10][0] == ("density", "flame"), f"frame 10 holds {lean[10][0]}")
+    check(lean_size < 0.3 * full_size, "the chosen bake is not much smaller")
+    played = Smoke(emitter, 10)
+    set_input(modifier, "Voxel Size", 0.1)
+    still = Smoke(emitter, 10)
+    print(f"  playback grids {played.grids}, smoke top {played.top:.3f} (live {live.top:.3f}), "
+          f"after a new voxel size {still.top:.3f}")
+    check("temperature" not in played.grids and "flame" in played.grids
+          and "glow" in played.grids, f"playback does not show the bake: {played.grids}")
+    check(abs(played.top - live.top) < 0.07, "the baked smoke is not the simulated smoke")
+    check(abs(still.top - played.top) < 1e-6, "playback does not read the bake")
+    check(not emitter.get(pyro_tools.SAVED_CACHE) and emitter.use_simulation_cache
+          and not pyro_tools.modifier_input(modifier, "Baking").value,
+          "the object was not put back after the bake")
+    wanted, done, last, baking, _left = pyro_tools.bake_state(emitter, scene)
+    check((wanted, done, last, baking) == (10, 10, 10, False), "the Pyro tab miscounts the bake")
+
+    # Velocity for motion blur, kept near the smoke only; and no flame.
+    set_input(modifier, "Voxel Size", 0.0625)
+    check(bpy.ops.pyro.delete_bake(active_only=True) == {"FINISHED"}, "Delete Bake failed")
+    blur, blur_size = bake(Flame=False, Velocity=True)
+    print(f"  density + velocity: {blur_size / 1e3:.1f} kB, grids {blur[10][0]}")
+    check(blur[10][0] == ("density", "velocity"), f"frame 10 holds {blur[10][0]}")
+    check(lean_size < blur_size < full_size, "velocity near the smoke is not in between")
+    # Pyro Display copes with a bake without density: the flame alone.
+    check(bpy.ops.pyro.delete_bake(active_only=True) == {"FINISHED"}, "Delete Bake failed")
+    fire, fire_size = bake(Density=False, Flame=True, Velocity=False)
+    shown = Smoke(emitter, 10)
+    print(f"  flame only: {fire_size / 1e3:.1f} kB, grids {fire[10][0]}; shown {shown.grids}, "
+          f"{shown.warnings}")
+    check(fire[10][0] == ("flame",), f"frame 10 holds {fire[10][0]}")
+    check(shown.grids == ["flame", "glow"],
+          f"the flame-only bake shows {shown.grids}")
+    check(not [w for w in shown.warnings if w[0] == "ERROR"], f"errors: {shown.warnings}")
+    check(bpy.ops.pyro.delete_bake(active_only=True) == {"FINISHED"}, "Delete Bake failed")
+    again = run_until(emitter, 10)
+    print(f"  after Delete Bake: grids {again.grids}, smoke top {again.top:.3f}")
+    check(again.grids == live.grids and abs(again.top - live.top) < 1e-6,
+          "Delete Bake did not bring the simulation back")
 
 
 def test_presets_fill_the_panel():
@@ -690,6 +822,7 @@ TESTS = [
     test_trails_fly_and_fall,
     test_viewport_shows_flame,
     test_bake_from_the_pyro_tab,
+    test_bake_keeps_chosen_grids,
     test_presets_fill_the_panel,
     test_emitter_motion_gives_velocity,
     test_initial_velocity_from_motion,

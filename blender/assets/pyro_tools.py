@@ -24,6 +24,7 @@ from bpy.app.handlers import persistent
 
 SIMULATION = "Pyro Simulation"
 EMITTER = "Pyro Emitter"
+PARTICLES = "Pyro Particles"
 BAKE_FOLDER = "//pyro_bake"
 PRESET_TABLE = "pyro_presets"  # On a modifier's node group: its presets, as JSON.
 APPLIED = "pyro_preset_applied"  # On an object: the preset last loaded into each modifier.
@@ -31,15 +32,19 @@ BAKE_PREP_INPUT = "Baking"  # Hidden Pyro Simulation input: on while the Bake bu
 
 
 def pyro_modifiers(obj):
-    """The object's Pyro Emitter and Pyro Simulation modifiers."""
+    """The object's Pyro Emitter, Pyro Simulation and Pyro Particles modifiers."""
     return [modifier for modifier in getattr(obj, "modifiers", ())
             if modifier.type == "NODES" and modifier.node_group is not None
-            and modifier.node_group.name.split(".")[0] in (SIMULATION, EMITTER)]
+            and modifier.node_group.name.split(".")[0] in (SIMULATION, EMITTER, PARTICLES)]
+
+
+def simulating(modifier):
+    """A Pyro Simulation or Pyro Particles modifier: one with a simulation to bake."""
+    return modifier.node_group.name.split(".")[0] in (SIMULATION, PARTICLES)
 
 
 def simulations(objects):
-    return [obj for obj in objects
-            if any(m.node_group.name.split(".")[0] == SIMULATION for m in pyro_modifiers(obj))]
+    return [obj for obj in objects if any(simulating(m) for m in pyro_modifiers(obj))]
 
 
 def bake_folder(obj, modifier):
@@ -49,6 +54,17 @@ def bake_folder(obj, modifier):
 def simulation_modifiers(obj):
     return [modifier for modifier in pyro_modifiers(obj)
             if modifier.node_group.name.split(".")[0] == SIMULATION]
+
+
+def particle_modifiers(obj):
+    return [modifier for modifier in pyro_modifiers(obj)
+            if modifier.node_group.name.split(".")[0] == PARTICLES]
+
+
+def zone_bakes(modifier):
+    """A modifier's bake entries for its Simulation Zones (Pyro Particles bakes those)."""
+    return [bake for bake in modifier.bakes
+            if bake.node is not None and bake.node.bl_idname == "GeometryNodeSimulationOutput"]
 
 
 def pyro_bake(modifier):
@@ -111,10 +127,11 @@ def bake_progress(obj, modifier):
 
 def bake_state(obj, scene):
     """(frames wanted, frames written, last frame written, baking, minutes left) of an object's
-    Pyro Simulation bake; baking means frames are still being written."""
+    Pyro Simulation (or else Pyro Particles) bake; baking means frames are still being
+    written."""
     wanted = scene.frame_end - scene.frame_start + 1
     done, last, per_frame, idle = 0, None, None, None
-    for modifier in simulation_modifiers(obj):
+    for modifier in (simulation_modifiers(obj) or particle_modifiers(obj))[:1]:
         done, last, per_frame, idle = bake_progress(obj, modifier)
     if obj.name == _job.get("object") and _interface_locked():
         baking = True  # The bake job this session started is still running.
@@ -129,7 +146,7 @@ def bake_state(obj, scene):
 
 
 _baking = set()  # Names of objects whose bake this session started.
-_queue = []  # Names of objects waiting for their bake: one bake job runs at a time.
+_queue = []  # (object, modifier, bake id) waiting to bake: one bake job runs at a time.
 _job = {}  # The bake job this session runs: "object", its object's name.
 SAVED_CACHE = "pyro_simulation_cache"  # On an object while it bakes: its Simulation Cache.
 
@@ -143,13 +160,15 @@ def _interface_locked():
 
 
 def prepare_bake(obj):
-    """Set an object's Pyro Simulation up for a bake of its Bake node: to disk, over the scene's
-    frames, through Pyro Bake Prep (only the grids chosen in its Bake panel), and without
-    keeping the simulated frames in memory meanwhile. Returns [(modifier, bake entry)]."""
+    """Set an object up for its Pyro bakes: to disk, over the scene's frames. A Pyro
+    Simulation bakes its Bake node through Pyro Bake Prep (only the grids chosen in its Bake
+    panel), without keeping the simulated frames in memory meanwhile; Pyro Particles bakes its
+    Simulation Zone. Returns [(modifier, bake entry)]."""
     for modifier in pyro_modifiers(obj):
         modifier.bake_target = "DISK"
         modifier.bake_directory = bake_folder(obj, modifier)
-    if any(pyro_bake(m) is None for m in simulation_modifiers(obj)):
+    if any(pyro_bake(m) is None for m in simulation_modifiers(obj)) or any(
+            not zone_bakes(m) for m in particle_modifiers(obj)):
         bpy.context.view_layer.update()  # Fills in the modifiers' bake entries.
     jobs = []
     for modifier in simulation_modifiers(obj):
@@ -167,6 +186,8 @@ def prepare_bake(obj):
         # costs memory.
         obj[SAVED_CACHE] = obj.use_simulation_cache
         obj.use_simulation_cache = False
+    for modifier in particle_modifiers(obj):
+        jobs.extend((modifier, bake) for bake in zone_bakes(modifier))
     return jobs
 
 
@@ -182,33 +203,47 @@ def finish_bake(obj):
         del obj[SAVED_CACHE]
 
 
-def bake_object(obj, invoke, override):
-    """Bake an object's Pyro Simulation Bake node: as a job (`invoke`, returns once it has
+def bake_one(obj, modifier_name, bake_id, invoke, override):
+    """Bake one bake entry of an object's modifier: as a job (`invoke`, returns once it has
     started) or now."""
+    args = dict(session_uid=obj.session_uid, modifier_name=modifier_name, bake_id=bake_id)
+    with bpy.context.temp_override(object=obj, active_object=obj, **override):
+        if invoke:
+            return bpy.ops.object.geometry_node_bake_single("INVOKE_DEFAULT", **args)
+        return bpy.ops.object.geometry_node_bake_single(**args)
+
+
+def bake_object(obj, invoke, override):
+    """Bake all of an object's Pyro bakes now (the job route queues them instead)."""
     result = {"CANCELLED"}
     for modifier, bake in prepare_bake(obj):
-        args = dict(session_uid=obj.session_uid, modifier_name=modifier.name,
-                    bake_id=bake.bake_id)
-        with bpy.context.temp_override(object=obj, active_object=obj, **override):
-            if invoke:
-                result = bpy.ops.object.geometry_node_bake_single("INVOKE_DEFAULT", **args)
-                break  # One job at a time.
-            result = bpy.ops.object.geometry_node_bake_single(**args)
+        result = bake_one(obj, modifier.name, bake.bake_id, invoke, override)
     return result
 
 
+def queue_bakes(objects):
+    """Queue every Pyro bake of the objects as (object, modifier, bake id): one job at a time."""
+    _queue[:] = []
+    for obj in objects:
+        _queue.extend((obj.name, modifier.name, bake.bake_id)
+                      for modifier, bake in prepare_bake(obj))
+        finish_bake(obj)
+
+
 def start_next_bake():
-    """Start the bake job of the next queued object. Returns True once one runs."""
+    """Start the next queued bake job. Returns True once one runs."""
     wm = bpy.context.window_manager
     scene = bpy.context.scene
     while _queue:
-        obj = scene.objects.get(_queue.pop(0))
+        name, modifier_name, bake_id = _queue.pop(0)
+        obj = scene.objects.get(name)
         if obj is None:
             continue
         window = bpy.context.window or (wm.windows[0] if wm.windows else None)
         override = {"window": window} if window is not None else {}
         scene.frame_set(scene.frame_start)
-        result = bake_object(obj, True, override)
+        prepare_bake(obj)
+        result = bake_one(obj, modifier_name, bake_id, True, override)
         if result & {"RUNNING_MODAL", "FINISHED"}:
             _job["object"] = obj.name
             return True
@@ -306,9 +341,9 @@ def can_bake(context):
 
 
 class PYRO_OT_bake(bpy.types.Operator):
-    """Bake the Pyro simulation of the selected objects over the scene's frame range, to a
-    pyro_bake folder next to the .blend file, keeping the grids chosen in the modifier's Bake
-    panel. Playback then reads the bake"""
+    """Bake the Pyro simulations and particles of the selected objects over the scene's frame
+    range, to a pyro_bake folder next to the .blend file, keeping the grids chosen in the Pyro
+    Simulation's Bake panel. Playback then reads the bake"""
 
     bl_idname = "pyro.bake"
     bl_label = "Bake Pyro"
@@ -339,7 +374,7 @@ class PYRO_OT_bake(bpy.types.Operator):
             # Runs as a job with a progress bar; Esc stops it. The Pyro tab follows its frames
             # and starts the next object's bake when one ends.
             _baking.update(obj.name for obj in objects)
-            _queue[:] = [obj.name for obj in objects]
+            queue_bakes(objects)
             if not start_next_bake():
                 return {"CANCELLED"}
             if not bpy.app.timers.is_registered(redraw_while_baking):
@@ -382,7 +417,7 @@ class PYRO_OT_delete_bake(bpy.types.Operator):
             return {"CANCELLED"}
         names = {obj.name for obj in objects}
         _baking.difference_update(names)
-        _queue[:] = [name for name in _queue if name not in names]
+        _queue[:] = [entry for entry in _queue if entry[0] not in names]
         for obj in objects:
             finish_bake(obj)
         # Deletes every bake of their node modifiers: the Bake node's, and the simulation
@@ -429,7 +464,7 @@ def draw_bake_buttons(layout, scene, objects, active_only):
                       + (f", about {left:.0f} min left" if left is not None else ""),
                       icon="TIME")
             col.label(text="Esc stops it; the frames so far stay as the bake.")
-        elif obj.name in _queue:
+        elif any(entry[0] == obj.name for entry in _queue):
             layout.label(text=f"{obj.name}: waiting to bake", icon="TIME")
         elif done and done < wanted:
             col = layout.column(align=True)
@@ -445,7 +480,7 @@ def draw_modifier_tab(self, context):
     """Under the modifiers in the Properties editor: Bake and Delete Bake for the object's
     Pyro Simulation, whose Bake panel chooses what the bake keeps."""
     obj = context.object
-    if obj is None or not simulation_modifiers(obj):
+    if obj is None or not (simulation_modifiers(obj) or particle_modifiers(obj)):
         return
     box = self.layout.box()
     box.label(text="Pyro Bake", icon="FILE_CACHE")
@@ -478,7 +513,7 @@ class VIEW3D_PT_pyro(bpy.types.Panel):
         box.label(text="Bake", icon="FILE_CACHE")
         selected = simulations(context.selected_objects)
         if not selected:
-            box.label(text="Select objects with a Pyro Simulation")
+            box.label(text="Select objects with a Pyro Simulation or Particles")
         else:
             box.label(text=", ".join(obj.name for obj in selected[:3])
                       + (" ..." if len(selected) > 3 else ""))

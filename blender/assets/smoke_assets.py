@@ -12,8 +12,11 @@ adds its catalogs to `datafiles/assets/blender_assets.cats.txt`, so that:
   mesh's volume or surface (Smoke, Campfire, Candle), or particles (Trail, Large Plume);
 - Add Modifier > Physics > Pyro Simulation simulates them: on the same object after a Pyro
   Emitter, or on any object with emitters in its Emitters collection; its presets set the look
-  of the simulation (Smoke, Fire, Explosion, Large Plume); and
-- Add > Pyro offers the building blocks both are made of, for setups built by hand.
+  of the simulation (Smoke, Fire, Explosion, Large Plume);
+- Add Modifier > Physics > Pyro Particles runs sparks, embers or debris (presets Sparks,
+  Embers, Debris): particles from the mesh or its Pyro Emitter points that inherit their
+  velocity, fall, swirl, bounce and can follow a Pyro Simulation's smoke; and
+- Add > Pyro offers the building blocks the first two are made of, for setups built by hand.
 
 It also copies pyro_tools.py (the viewport sidebar's Pyro tab: Bake, Delete Bake, Show Flames)
 into `scripts/startup`. Each modifier's blocks pass one Settings bundle instead of dozens of
@@ -37,6 +40,10 @@ TOOLS_FILE = "pyro_tools.py"
 PRESET_TABLE = "pyro_presets"  # Custom property of a modifier group: its presets, as JSON.
 MODIFIER = "Pyro Simulation"
 EMITTER_MODIFIER = "Pyro Emitter"
+PARTICLE_MODIFIER = "Pyro Particles"
+# The Pyro Emitter's own particle block (Emit Type Particles), which emits smoke from particles.
+PARTICLE_SOURCE = "Pyro Particle Source"
+PARTICLE_MATERIAL = "Pyro Particle"
 GAS_NODE = "GeometryNodeMantaGasStep"
 
 
@@ -1163,7 +1170,7 @@ def build_fill():
 
 def build_particles():
     tree = new_group(
-        "Pyro Particles",
+        PARTICLE_SOURCE,
         "A particle simulation off the emitter's surface: particles leave it, slow down, fall "
         "and fade, each emitting a puff that carries its velocity")
     socket(tree, "Emitter", "NodeSocketGeometry")
@@ -1370,7 +1377,7 @@ def build_emitter_modifier(blocks):
     b.link(settings, fill.inputs["Settings"])
     b.link(b.equal(s["Emit Type"], 2.0), fill.inputs["Surface"])
     b.link(weight, fill.inputs["Weight"])
-    particles = b.new("GeometryNodeGroup", node_tree=blocks["Pyro Particles"])
+    particles = b.new("GeometryNodeGroup", node_tree=blocks[PARTICLE_SOURCE])
     b.link(mesh, particles.inputs["Emitter"])
     b.link(settings, particles.inputs["Settings"])
     by_type = b.new("GeometryNodeIndexSwitch", data_type="GEOMETRY")
@@ -2277,16 +2284,502 @@ def build_simulation_modifier(blocks, materials):
     return tree
 
 
+# --------------------------------------------------------------------------------------------
+# Pyro Particles: a particle simulation of its own (sparks, embers, debris), emitted from the
+# object's mesh or its Pyro Emitter's points, inheriting their velocity, falling under gravity
+# and optionally carried by a Pyro Simulation's smoke.
+
+PARTICLE_SOCKETS = dict(SOCKET_TYPES, OBJECT="NodeSocketObject", MATERIAL="NodeSocketMaterial",
+                        RGBA="NodeSocketColor")
+PARTICLE_EMIT_FROM = ("Surface", "Volume")
+PARTICLE_DISPLAY = ("Points", "Icosphere", "Object")
+# (panel, ((name, kind, default, description[, minimum[, maximum]]), ...)); the defaults are
+# the Sparks preset's.
+PARTICLE_PANELS = (
+    ("Preset", (
+        ("Preset", "MENU", None, "Fills in the settings below with a preset's values, which you "
+                                 "can then change. Custom leaves them as they are"),)),
+    ("Emission", (
+        ("Emit From", "MENU", None, "Where on this object's mesh new particles start"),
+        ("From Pyro Points", "BOOLEAN", True, "Emit from this object's Pyro Emitter points "
+                                              "instead of its mesh, when it has any (put this "
+                                              "modifier after the Pyro Emitter)"),
+        ("Rate", "FLOAT", 400.0, "New particles per second", 0.0),
+        ("Start Frame", "FLOAT", 1.0, "Frame the emission starts on"),
+        ("End Frame", "FLOAT", 250.0, "Last frame that emits"),
+        ("Lifetime", "FLOAT", 1.0, "Seconds each particle lives", 0.001),
+        ("Lifetime Variation", "FLOAT", 0.5, "How much shorter some live, at random; 1 ranges "
+                                             "down to nothing", 0.0, 1.0),
+        ("Seed", "INT", 0, "Random seed", 0))),
+    ("Velocity", (
+        ("Inherit Velocity", "FLOAT", 1.0, "Share of the source's velocity new particles take: "
+                                           "the object's motion, or the Pyro Emitter points' "
+                                           "velocity"),
+        ("Normal Speed", "FLOAT", 2.0, "Speed out of the surface along its normals (outward "
+                                       "from a pyro point)"),
+        ("Spread", "FLOAT", 1.5, "Random speed in every direction", 0.0),
+        ("Velocity", "VECTOR", (0.0, 0.0, 0.0), "Velocity added to every new particle"))),
+    ("Forces", (
+        ("Gravity", "VECTOR", (0.0, 0.0, -9.81), "World units per second squared"),
+        ("Drag", "FLOAT", 0.5, "How fast they slow down in still air, per second", 0.0),
+        ("Turbulence", "FLOAT", 0.0, "Strength of a random swirling force, world units per "
+                                     "second squared; 0 is off", 0.0),
+        ("Turbulence Scale", "FLOAT", 0.5, "Size of the swirls", 0.001),
+        ("Turbulence Speed", "FLOAT", 1.0, "How fast the swirls change", 0.0),
+        ("Follow Smoke", "FLOAT", 0.0, "How strongly the smoke's flow carries the particles, per "
+                                       "second: 0 ignores it, high values move with the smoke",
+         0.0),
+        ("Smoke Object", "OBJECT", None, "Object with a Pyro Simulation whose smoke carries the "
+                                         "particles. Empty uses this object's own smoke, when a "
+                                         "Pyro Simulation comes before this modifier"))),
+    ("Ground", (
+        ("Ground", "BOOLEAN", True, "Bounce off a horizontal ground plane"),
+        ("Ground Height", "FLOAT", 0.0, "World height of the ground plane"),
+        ("Bounciness", "FLOAT", 0.4, "Share of the speed kept when bouncing", 0.0, 1.0),
+        ("Friction", "FLOAT", 0.3, "Share of the sideways speed lost in each bounce", 0.0, 1.0))),
+    ("Look", (
+        ("Display As", "MENU", None, "Points, or an instance at each particle: an icosphere or "
+                                     "the Instance Object, scaled by the particle's radius"),
+        ("Instance Object", "OBJECT", None, "Object instanced at each particle with Display As "
+                                            "Object; its size 1 is the particle's radius"),
+        ("Size", "FLOAT", 0.01, "Radius of a new particle", 0.0001),
+        ("Size Variation", "FLOAT", 0.5, "How much smaller some are, at random", 0.0, 1.0),
+        ("End Size", "FLOAT", 0.2, "Radius at the end of a particle's life, relative to its "
+                                   "start", 0.0),
+        ("Spin", "FLOAT", 0.0, "Instances: how fast they tumble, radians per second", 0.0),
+        ("Color", "RGBA", (1.0, 0.45, 0.1, 1.0), "Colour of the particles and their glow"),
+        ("Glow", "FLOAT", 30.0, "Emission strength of a new particle; it fades with age. 0 for "
+                                "debris", 0.0),
+        ("Glow Fade", "FLOAT", 2.0, "How the glow dies over a particle's life: 1 evenly, higher "
+                                    "sooner", 0.0),
+        ("Material", "MATERIAL", None, "The particles' material; the default glows by the 'glow' "
+                                       "and 'color' attributes"),
+        ("Show Mesh", "BOOLEAN", True, "Keep this object's mesh visible"))),
+)
+PARTICLE_PRESETS = {
+    "Sparks": {"Emit From": "Surface", "Rate": 400.0, "Lifetime": 1.0, "Lifetime Variation": 0.5,
+               "Inherit Velocity": 1.0, "Normal Speed": 2.0, "Spread": 1.5,
+               "Velocity": (0.0, 0.0, 0.0), "Drag": 0.5, "Turbulence": 0.0,
+               "Turbulence Scale": 0.5, "Follow Smoke": 0.0, "Ground": True,
+               "Bounciness": 0.4, "Friction": 0.3, "Display As": "Points", "Size": 0.01,
+               "Size Variation": 0.5, "End Size": 0.2, "Spin": 0.0,
+               "Color": (1.0, 0.45, 0.1, 1.0), "Glow": 30.0, "Glow Fade": 2.0},
+    "Embers": {"Emit From": "Volume", "Rate": 60.0, "Lifetime": 3.0, "Lifetime Variation": 0.5,
+               "Inherit Velocity": 0.5, "Normal Speed": 0.3, "Spread": 0.6,
+               "Velocity": (0.0, 0.0, 1.0), "Drag": 1.5, "Turbulence": 3.0,
+               "Turbulence Scale": 0.4, "Follow Smoke": 3.0, "Ground": True, "Bounciness": 0.1,
+               "Friction": 0.8, "Display As": "Points", "Size": 0.015, "Size Variation": 0.6,
+               "End Size": 0.4, "Spin": 0.0, "Color": (1.0, 0.25, 0.04, 1.0), "Glow": 12.0,
+               "Glow Fade": 1.0},
+    "Debris": {"Emit From": "Surface", "Rate": 120.0, "Lifetime": 4.0,
+               "Lifetime Variation": 0.3, "Inherit Velocity": 1.0, "Normal Speed": 5.0,
+               "Spread": 2.5, "Velocity": (0.0, 0.0, 1.0), "Drag": 0.1, "Turbulence": 0.0,
+               "Turbulence Scale": 0.5, "Follow Smoke": 0.0, "Ground": True, "Bounciness": 0.3,
+               "Friction": 0.5, "Display As": "Icosphere", "Size": 0.04,
+               "Size Variation": 0.6, "End Size": 1.0, "Spin": 6.0,
+               "Color": (0.08, 0.07, 0.06, 1.0), "Glow": 0.0, "Glow Fade": 1.0},
+}
+
+
+def build_particle_material():
+    """Glowing particles: base and emission colour from the 'color' attribute and emission
+    strength from 'glow', read from the points themselves or from the instancer."""
+    material = bpy.data.materials.get(PARTICLE_MATERIAL)
+    if material is None:
+        material = bpy.data.materials.new(PARTICLE_MATERIAL)
+    if material.node_tree is None:
+        material.use_nodes = True
+    material.diffuse_color = (1.0, 0.45, 0.1, 1.0)
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+
+    def attribute(name, kind):
+        node = nodes.new("ShaderNodeAttribute")
+        node.attribute_name = name
+        node.attribute_type = kind
+        return node
+
+    # One of each pair is missing (zero): points carry the attributes, instances their instancer.
+    color = nodes.new("ShaderNodeVectorMath")
+    color.operation = "ADD"
+    links.new(attribute("color", "GEOMETRY").outputs["Color"], color.inputs[0])
+    links.new(attribute("color", "INSTANCER").outputs["Color"], color.inputs[1])
+    glow = nodes.new("ShaderNodeMath")
+    glow.operation = "ADD"
+    links.new(attribute("glow", "GEOMETRY").outputs["Fac"], glow.inputs[0])
+    links.new(attribute("glow", "INSTANCER").outputs["Fac"], glow.inputs[1])
+    surface = nodes.new("ShaderNodeBsdfPrincipled")
+    surface.inputs["Roughness"].default_value = 0.6
+    links.new(color.outputs[0], surface.inputs["Base Color"])
+    links.new(color.outputs[0], surface.inputs["Emission Color"])
+    links.new(glow.outputs[0], surface.inputs["Emission Strength"])
+    output = nodes.new("ShaderNodeOutputMaterial")
+    links.new(surface.outputs[0], output.inputs["Surface"])
+    return material
+
+
+def sample_index(b, geometry, value, kind="FLOAT_VECTOR", index=None):
+    node = b.new("GeometryNodeSampleIndex", data_type=kind, domain="POINT")
+    b.link(geometry, node.inputs["Geometry"])
+    b.link(value, node.inputs["Value"])
+    b.link(index if index is not None else b.new("GeometryNodeInputIndex").outputs[0],
+           node.inputs["Index"])
+    return node.outputs[0]
+
+
+def particle_step(b, inp, particles, dt, elapsed, smoke_grid, has_smoke):
+    """Move the particles one step: gravity, turbulence, following the smoke, drag, the ground
+    bounce; then age them and drop those past their life."""
+    velocity = named_attribute(b, "velocity", "FLOAT_VECTOR")
+    position = b.new("GeometryNodeInputPosition").outputs[0]
+    noise = b.new("ShaderNodeTexNoise", noise_dimensions="4D")
+    b.link(position, noise.inputs["Vector"])
+    b.link(b.math("MULTIPLY", elapsed, inp["Turbulence Speed"]), noise.inputs["W"])
+    b.link(b.math("DIVIDE", 1.0, b.math("MAXIMUM", inp["Turbulence Scale"], 1.0e-3)),
+           noise.inputs["Scale"])
+    noise.inputs["Detail"].default_value = 1.0
+    swirl = b.vmath("SCALE", b.vmath("SUBTRACT", noise.outputs["Color"], (0.5, 0.5, 0.5)),
+                    scale=b.math("MULTIPLY", inp["Turbulence"], 2.0))
+    velocity = b.vmath("ADD", velocity, b.vmath("SCALE", b.vmath("ADD", inp["Gravity"], swirl),
+                                                scale=dt))
+    # Follow Smoke: move part of the way to the smoke's velocity where the particle is.
+    flow = b.new("GeometryNodeSampleGrid", data_type="VECTOR")
+    b.link(smoke_grid, flow.inputs["Grid"])
+    b.link(position, flow.inputs["Position"])
+    pull = b.math("MULTIPLY", clamp01(b, b.math("MULTIPLY", inp["Follow Smoke"], dt)), has_smoke)
+    velocity = b.vmath("ADD", velocity, b.vmath("SCALE", b.vmath(
+        "SUBTRACT", flow.outputs[0], velocity), scale=pull))
+    velocity = b.vmath("SCALE", velocity, scale=b.math("EXPONENT", b.math(
+        "MULTIPLY", b.math("MULTIPLY", inp["Drag"], dt), -1.0)))
+    moved = b.vmath("ADD", position, b.vmath("SCALE", velocity, scale=dt))
+    # Ground: below it, mirror back up by Bounciness and lose speed.
+    x, y, z = xyz(b, moved)
+    vx, vy, vz = xyz(b, velocity)
+    ground = inp["Ground Height"]
+    below = b.math("MULTIPLY", switch(b, "FLOAT", inp["Ground"], 0.0, 1.0),
+                   b.math("LESS_THAN", z, ground))
+    keep = b.math("SUBTRACT", 1.0, inp["Friction"])
+    bounced = vector(b, x, y, b.math("ADD", ground, b.math("MULTIPLY", b.math(
+        "SUBTRACT", ground, z), inp["Bounciness"])))
+    rebound = vector(b, b.math("MULTIPLY", vx, keep), b.math("MULTIPLY", vy, keep),
+                     b.math("MULTIPLY", b.math("ABSOLUTE", vz), inp["Bounciness"]))
+    # Both from the same positions and velocities: captured before either changes.
+    capture = b.new("GeometryNodeCaptureAttribute", domain="POINT")
+    capture.capture_items.new("VECTOR", "Velocity")
+    capture.capture_items.new("VECTOR", "Position")
+    b.link(particles, capture.inputs["Geometry"])
+    b.link(switch(b, "VECTOR", below, velocity, rebound), capture.inputs["Velocity"])
+    b.link(switch(b, "VECTOR", below, moved, bounced), capture.inputs["Position"])
+    placed = b.new("GeometryNodeSetPosition")
+    b.link(capture.outputs["Geometry"], placed.inputs["Geometry"])
+    b.link(capture.outputs["Position"], placed.inputs["Position"])
+    points = store_attribute(b, placed.outputs[0], "velocity", capture.outputs["Velocity"],
+                             "FLOAT_VECTOR")
+    points = store_attribute(b, points, "age", b.math("ADD", named_attribute(b, "age"), dt))
+    dead = b.new("GeometryNodeDeleteGeometry", domain="POINT")
+    b.link(points, dead.inputs["Geometry"])
+    b.link(b.math("GREATER_THAN", named_attribute(b, "age"), named_attribute(b, "life")),
+           dead.inputs["Selection"])
+    return dead.outputs[0]
+
+
+def particle_sources(b, inp, mesh, previous_mesh, pyro, use_pyro, origin_motion, dt, count,
+                     seed):
+    """Points where new particles start, each with 'pyro_launch': the velocity it inherits
+    from the source (times Inherit Velocity) plus Normal Speed along the surface's normal."""
+    # Each vertex's motion since the previous step, carried onto the new points.
+    moving = store_attribute(b, mesh, "pyro_motion",
+                             motion_since(b, mesh, previous_mesh, dt), "FLOAT_VECTOR")
+    inherit = inp["Inherit Velocity"]
+    motion = named_attribute(b, "pyro_motion", "FLOAT_VECTOR")
+
+    # Surface: as many per area.
+    area = b.new("GeometryNodeAttributeStatistic", data_type="FLOAT", domain="FACE")
+    b.link(moving, area.inputs["Geometry"])
+    b.link(b.new("GeometryNodeInputMeshFaceArea").outputs[0], area.inputs["Attribute"])
+    spawn = b.new("GeometryNodeDistributePointsOnFaces")
+    b.link(moving, spawn.inputs["Mesh"])
+    b.link(b.math("DIVIDE", count, b.math("MAXIMUM", area.outputs["Sum"], 1.0e-6)),
+           spawn.inputs["Density"])
+    b.link(seed, spawn.inputs["Seed"])
+    on_surface = store_attribute(b, spawn.outputs["Points"], "pyro_launch", b.vmath(
+        "ADD", b.vmath("SCALE", motion, scale=inherit),
+        b.vmath("SCALE", spawn.outputs["Normal"], scale=inp["Normal Speed"])), "FLOAT_VECTOR")
+
+    # Volume: as many per volume; the mesh's volume by the divergence theorem.
+    signed = b.new("GeometryNodeAttributeStatistic", data_type="FLOAT", domain="FACE")
+    b.link(moving, signed.inputs["Geometry"])
+    b.link(b.math("MULTIPLY", b.vmath("DOT_PRODUCT", b.new("GeometryNodeInputPosition").outputs[0],
+                                      b.new("GeometryNodeInputNormal").outputs[0]),
+                  b.new("GeometryNodeInputMeshFaceArea").outputs[0]), signed.inputs["Attribute"])
+    volume = b.math("MAXIMUM", b.math("DIVIDE", b.math("ABSOLUTE", signed.outputs["Sum"]), 3.0),
+                    1.0e-6)
+    fog = b.new("GeometryNodeMeshToVolume")
+    b.link(moving, fog.inputs["Mesh"])
+    fog.inputs["Resolution Mode"].default_value = "Amount"
+    fog.inputs["Voxel Amount"].default_value = 32.0
+    inside = b.new("GeometryNodeDistributePointsInVolume")
+    inside.inputs["Mode"].default_value = "Random"
+    b.link(fog.outputs[0], inside.inputs["Volume"])
+    b.link(b.math("DIVIDE", count, volume), inside.inputs["Density"])
+    b.link(seed, inside.inputs["Seed"])
+
+    def nearest(value):
+        sample = b.new("GeometryNodeSampleNearestSurface", data_type="FLOAT_VECTOR")
+        b.link(moving, sample.inputs["Mesh"])
+        b.link(value, sample.inputs["Value"])
+        return sample.outputs["Value"]
+
+    in_volume = store_attribute(b, inside.outputs[0], "pyro_launch", b.vmath(
+        "ADD", b.vmath("SCALE", nearest(motion), scale=inherit),
+        b.vmath("SCALE", nearest(b.new("GeometryNodeInputNormal").outputs[0]),
+                scale=inp["Normal Speed"])), "FLOAT_VECTOR")
+    from_mesh = menu_switch(b, "GEOMETRY", inp["Emit From"],
+                            [("Surface", on_surface), ("Volume", in_volume)])
+
+    # Pyro points: random ones, inside their puff, with their velocity (the object's motion
+    # where they carry none).
+    picks = b.new("GeometryNodePoints")
+    whole = b.math("FLOOR", b.math("ADD", count, random(b, "FLOAT", 0.0, 1.0, seed,
+                                                        b.math("ADD", inp["Seed"], 17.0))))
+    b.link(b.math("MULTIPLY", whole, use_pyro), picks.inputs["Count"])
+    which = random(b, "INT", 0, b.math("MAXIMUM", b.math("SUBTRACT", point_count(b, pyro), 1.0),
+                                       0.0),
+                   None, b.math("ADD", seed, 3.0))
+    which = b.math("FLOOR", which)
+    own = b.new("GeometryNodeInputNamedAttribute", data_type="FLOAT_VECTOR")
+    own.inputs["Name"].default_value = "velocity"
+    carried = switch(b, "VECTOR", own.outputs["Exists"], origin_motion, own.outputs["Attribute"])
+    offset = random_in_ball(b, None, b.math("ADD", seed, 5.0))
+    reach = b.math("MULTIPLY", sample_index(b, pyro, named_attribute(b, "radius"), "FLOAT",
+                                            which), 0.5)
+    placed = b.new("GeometryNodeSetPosition")
+    b.link(picks.outputs[0], placed.inputs["Geometry"])
+    b.link(b.vmath("ADD", sample_index(b, pyro, b.new("GeometryNodeInputPosition").outputs[0],
+                                       index=which),
+                   b.vmath("SCALE", offset, scale=reach)), placed.inputs["Position"])
+    from_points = store_attribute(b, placed.outputs[0], "pyro_launch", b.vmath(
+        "ADD", b.vmath("SCALE", sample_index(b, pyro, carried, index=which), scale=inherit),
+        b.vmath("SCALE", b.vmath("NORMALIZE", offset), scale=inp["Normal Speed"])),
+        "FLOAT_VECTOR")
+    return switch(b, "GEOMETRY", use_pyro, from_mesh, from_points)
+
+
+def build_particle_modifier(material):
+    tree = new_group(
+        PARTICLE_MODIFIER,
+        "A particle simulation of sparks, embers or debris: particles emitted from this "
+        "object's mesh, or its Pyro Emitter's points, take on their velocity, fall under "
+        "gravity, slow down, swirl, bounce off the ground and can be carried by a Pyro "
+        "Simulation's smoke. They shrink and their glow fades with age")
+    tree.is_modifier = True
+    socket(tree, "Geometry", "NodeSocketGeometry")
+    socket(tree, "Geometry", "NodeSocketGeometry", in_out="OUTPUT")
+    for title, items in PARTICLE_PANELS:
+        panel = tree.interface.new_panel(title, default_closed=title not in ("Preset",
+                                                                             "Emission"))
+        for name, kind, default, description, *limits in items:
+            socket(tree, name, PARTICLE_SOCKETS[kind], default=default,
+                   minimum=limits[0] if limits else None,
+                   maximum=limits[1] if len(limits) > 1 else None,
+                   description=description, parent=panel)
+    b = Builder(tree)
+    group_in = b.new("NodeGroupInput")
+    group_out = b.new("NodeGroupOutput")
+    inp = group_in.outputs
+    preset_loader(b, tree, inp["Preset"], PARTICLE_PRESETS)
+
+    # Simulated in world space, like the Pyro Simulation.
+    frame = b.new("GeometryNodeInputSceneTime").outputs["Frame"]
+    self_info = b.new("GeometryNodeObjectInfo", transform_space="ORIGINAL")
+    b.link(b.new("GeometryNodeSelfObject").outputs[0], self_info.inputs["Object"])
+    world = self_info.outputs["Transform"]
+    origin = self_info.outputs["Location"]
+    to_world = b.new("GeometryNodeTransform")
+    to_world.inputs["Mode"].default_value = "Matrix"
+    b.link(inp["Geometry"], to_world.inputs["Geometry"])
+    b.link(world, to_world.inputs["Transform"])
+    parts = b.new("GeometryNodeSeparateComponents")
+    b.link(to_world.outputs[0], parts.inputs[0])
+    mesh = parts.outputs["Mesh"]
+    # A Pyro Emitter's points, as the Pyro Simulation gathers them.
+    only_pyro = b.new("GeometryNodeDeleteGeometry", domain="POINT")
+    b.link(parts.outputs["Point Cloud"], only_pyro.inputs["Geometry"])
+    not_pyro = b.new("FunctionNodeBooleanMath", operation="NOT")
+    b.link(named_attribute(b, "pyro", "BOOLEAN"), not_pyro.inputs[0])
+    b.link(not_pyro.outputs[0], only_pyro.inputs["Selection"])
+    pyro = only_pyro.outputs[0]
+    use_pyro = b.math("MULTIPLY", switch(b, "FLOAT", inp["From Pyro Points"], 0.0, 1.0),
+                      b.math("GREATER_THAN", point_count(b, pyro), 0.0))
+
+    # The smoke to follow: the Smoke Object's, else this object's own; none, no following.
+    smoke_info = b.new("GeometryNodeObjectInfo", transform_space="ORIGINAL")
+    b.link(inp["Smoke Object"], smoke_info.inputs["Object"])
+    smoke_world = b.new("GeometryNodeTransform")
+    smoke_world.inputs["Mode"].default_value = "Matrix"
+    b.link(smoke_info.outputs["Geometry"], smoke_world.inputs["Geometry"])
+    b.link(smoke_info.outputs["Transform"], smoke_world.inputs["Transform"])
+    smoke_parts = b.new("GeometryNodeSeparateComponents")
+    b.link(smoke_world.outputs[0], smoke_parts.inputs[0])
+    other_has = has_grid(b, smoke_parts.outputs["Volume"], "velocity")
+    own_has = has_grid(b, parts.outputs["Volume"], "velocity")
+    smoke = switch(b, "GEOMETRY", other_has, parts.outputs["Volume"],
+                   smoke_parts.outputs["Volume"])
+    any_smoke = b.new("FunctionNodeBooleanMath", operation="OR")
+    b.link(other_has, any_smoke.inputs[0])
+    b.link(own_has, any_smoke.inputs[1])
+    has_smoke = switch(b, "FLOAT", any_smoke.outputs[0], 0.0, 1.0)
+    # Only read when there is one (a missing grid would warn).
+    smoke_grid = switch(b, "VECTOR", any_smoke.outputs[0], (0.0, 0.0, 0.0),
+                        get_grid(b, smoke, "velocity", "VECTOR"))
+
+    sim_in = b.new("GeometryNodeSimulationInput")
+    sim_out = b.new("GeometryNodeSimulationOutput")
+    sim_in.pair_with_output(sim_out)
+    for kind, name in (("GEOMETRY", "Previous Mesh"), ("VECTOR", "Previous Origin"),
+                       ("FLOAT", "Elapsed"), ("INT", "Next ID"), ("INT", "Step")):
+        sim_out.state_items.new(kind, name)
+    # The first step starts from where the object is: no motion yet.
+    b.link(mesh, sim_in.inputs["Previous Mesh"])
+    b.link(origin, sim_in.inputs["Previous Origin"])
+    dt = sim_in.outputs["Delta Time"]
+    elapsed = sim_in.outputs["Elapsed"]
+    next_id = sim_in.outputs["Next ID"]
+    step = sim_in.outputs["Step"]
+
+    alive = particle_step(b, inp, sim_in.outputs["Geometry"], dt, elapsed, smoke_grid,
+                          has_smoke)
+
+    # New particles, Rate per second from Start Frame to End Frame.
+    emitting = b.math("MULTIPLY", b.math("GREATER_THAN", frame, b.math(
+        "SUBTRACT", inp["Start Frame"], 1.0e-4)), b.math("LESS_THAN", frame, b.math(
+            "ADD", inp["End Frame"], 1.0e-4)))
+    count = b.math("MINIMUM", b.math("MULTIPLY", b.math("MULTIPLY", inp["Rate"], dt), emitting),
+                   1.0e6)
+    origin_motion = b.vmath("SCALE", b.vmath("SUBTRACT", origin, sim_in.outputs["Previous Origin"]),
+                            scale=b.math("DIVIDE", b.math("GREATER_THAN", dt, 0.0),
+                                         b.math("MAXIMUM", dt, 1.0e-6)))
+    seed = b.math("ADD", b.math("MULTIPLY", inp["Seed"], 7919.0), b.math("MULTIPLY", step, 13.0))
+    sources = particle_sources(b, inp, mesh, sim_in.outputs["Previous Mesh"], pyro, use_pyro,
+                               origin_motion, dt, count, seed)
+    # A clean point cloud of them (no attributes of the mesh), launched at a random moment
+    # within the step so a moving emitter leaves no gaps.
+    born_count = point_count(b, sources)
+    born = b.new("GeometryNodePoints")
+    b.link(born_count, born.inputs["Count"])
+    index = b.new("GeometryNodeInputIndex").outputs[0]
+    launch = b.vmath("ADD", b.vmath("ADD", sample_index(
+        b, sources, named_attribute(b, "pyro_launch", "FLOAT_VECTOR")), inp["Velocity"]),
+        b.vmath("SCALE", random_in_ball(b, index, b.math("ADD", seed, 11.0)),
+                scale=inp["Spread"]))
+    early = b.math("MULTIPLY", random(b, "FLOAT", 0.0, 1.0, index, b.math("ADD", seed, 13.0)),
+                   dt)
+    # Flown for `early` seconds already, under gravity: x + v t + g t^2 / 2, v + g t.
+    b.link(b.vmath("ADD", sample_index(b, sources, b.new("GeometryNodeInputPosition").outputs[0]),
+                   b.vmath("ADD", b.vmath("SCALE", launch, scale=early), b.vmath(
+                       "SCALE", inp["Gravity"], scale=b.math("MULTIPLY", b.math(
+                           "MULTIPLY", early, early), 0.5)))), born.inputs["Position"])
+    launch = b.vmath("ADD", launch, b.vmath("SCALE", inp["Gravity"], scale=early))
+    ident = b.math("ADD", next_id, index)
+    new = store_attribute(b, born.outputs[0], "id", ident, "INT")
+    new = store_attribute(b, new, "velocity", launch, "FLOAT_VECTOR")
+    new = store_attribute(b, new, "age", early)
+    new = store_attribute(b, new, "life", b.math("MULTIPLY", inp["Lifetime"], b.math(
+        "SUBTRACT", 1.0, b.math("MULTIPLY", inp["Lifetime Variation"], random(
+            b, "FLOAT", 0.0, 1.0, ident, b.math("ADD", inp["Seed"], 7.0))))))
+    new = store_attribute(b, new, "size", b.math("MULTIPLY", inp["Size"], b.math(
+        "SUBTRACT", 1.0, b.math("MULTIPLY", inp["Size Variation"], random(
+            b, "FLOAT", 0.0, 1.0, ident, b.math("ADD", inp["Seed"], 9.0))))))
+    join = b.new("GeometryNodeJoinGeometry")
+    b.link(alive, join.inputs[0])
+    b.link(new, join.inputs[0])
+    b.link(join.outputs[0], sim_out.inputs["Geometry"])
+    b.link(mesh, sim_out.inputs["Previous Mesh"])
+    b.link(origin, sim_out.inputs["Previous Origin"])
+    b.link(b.math("ADD", elapsed, dt), sim_out.inputs["Elapsed"])
+    b.link(b.math("ADD", next_id, born_count), sim_out.inputs["Next ID"])
+    b.link(b.math("ADD", step, 1.0), sim_out.inputs["Step"])
+
+    # Look: shrink and fade with age.
+    particles = sim_out.outputs["Geometry"]
+    spent = clamp01(b, b.math("DIVIDE", named_attribute(b, "age"),
+                              b.math("MAXIMUM", named_attribute(b, "life"), 1.0e-4)))
+    radius = b.math("MULTIPLY", named_attribute(b, "size"), mix(b, 1.0, inp["End Size"], spent))
+    sized = b.new("GeometryNodeSetPointRadius")
+    b.link(particles, sized.inputs["Points"])
+    b.link(radius, sized.inputs["Radius"])
+    shown = store_attribute(b, sized.outputs[0], "glow", b.math("MULTIPLY", inp["Glow"], b.math(
+        "POWER", b.math("SUBTRACT", 1.0, spent), inp["Glow Fade"])))
+    shown = store_attribute(b, shown, "color", inp["Color"], "FLOAT_COLOR")
+    as_points = b.new("GeometryNodeSetMaterial")
+    b.link(shown, as_points.inputs["Geometry"])
+    b.link(inp["Material"], as_points.inputs["Material"])
+    # Instances: a random orientation, tumbling at Spin about a random axis.
+    turn = b.vmath("ADD", random(b, "FLOAT_VECTOR", (0.0, 0.0, 0.0),
+                                 (6.283185, 6.283185, 6.283185), None,
+                                 b.math("ADD", inp["Seed"], 19.0)),
+                   b.vmath("SCALE", b.vmath("NORMALIZE", random_in_ball(
+                       b, None, b.math("ADD", inp["Seed"], 23.0))),
+                       scale=b.math("MULTIPLY", named_attribute(b, "age"), inp["Spin"])))
+    rotation = b.new("FunctionNodeEulerToRotation")
+    b.link(turn, rotation.inputs[0])
+    ball = b.new("GeometryNodeMeshIcoSphere")
+    ball.inputs["Radius"].default_value = 1.0
+    ball.inputs["Subdivisions"].default_value = 1
+    ball_material = b.new("GeometryNodeSetMaterial")
+    b.link(ball.outputs["Mesh"], ball_material.inputs["Geometry"])
+    b.link(inp["Material"], ball_material.inputs["Material"])
+    instance_info = b.new("GeometryNodeObjectInfo", transform_space="ORIGINAL")
+    b.link(inp["Instance Object"], instance_info.inputs["Object"])
+    instance_info.inputs["As Instance"].default_value = True
+
+    def instanced(shape):
+        node = b.new("GeometryNodeInstanceOnPoints")
+        b.link(shown, node.inputs["Points"])
+        b.link(shape, node.inputs["Instance"])
+        b.link(rotation.outputs[0], node.inputs["Rotation"])
+        b.link(radius, node.inputs["Scale"])
+        return node.outputs[0]
+
+    display = menu_switch(b, "GEOMETRY", inp["Display As"], [
+        ("Points", as_points.outputs[0]), ("Icosphere", instanced(ball_material.outputs[0])),
+        ("Object", instanced(instance_info.outputs["Geometry"]))])
+    to_local = b.new("GeometryNodeTransform")
+    to_local.inputs["Mode"].default_value = "Matrix"
+    invert = b.new("FunctionNodeInvertMatrix")
+    b.link(world, invert.inputs["Matrix"])
+    b.link(display, to_local.inputs["Geometry"])
+    b.link(invert.outputs["Matrix"], to_local.inputs["Transform"])
+
+    # Everything else the object had (pyro points for a Pyro Simulation after this, smoke,
+    # curves) passes through; the mesh if Show Mesh.
+    own = b.new("GeometryNodeSeparateComponents")
+    b.link(inp["Geometry"], own.inputs[0])
+    out = b.new("GeometryNodeJoinGeometry")
+    b.link(switch(b, "GEOMETRY", inp["Show Mesh"], None, own.outputs["Mesh"]), out.inputs[0])
+    for name in ("Point Cloud", "Curve", "Volume", "Instances"):
+        b.link(own.outputs[name], out.inputs[0])
+    b.link(to_local.outputs[0], out.inputs[0])
+    b.link(out.outputs[0], group_out.inputs["Geometry"])
+    input_item(tree, "Preset").default_value = "Sparks"
+    input_item(tree, "Emit From").default_value = "Surface"
+    input_item(tree, "Display As").default_value = "Points"
+    input_item(tree, "Material").default_value = material
+    arrange(tree)
+    return tree
+
+
 BLOCK_NAMES = ("Pyro Emitter Preset", "Pyro Burst", "Pyro Trails", "Pyro Fill",
-               "Pyro Particles", "Pyro Preset", "Pyro Gather", "Pyro Domain", "Pyro Colliders",
+               PARTICLE_SOURCE, "Pyro Preset", "Pyro Gather", "Pyro Domain", "Pyro Colliders",
                "Pyro Solver", "Pyro Display", "Pyro Bake Prep", "Pyro Point Source",
                "Pyro Collider", "Turbulence Layer")
-MODIFIER_NAMES = (EMITTER_MODIFIER, MODIFIER)
+MODIFIER_NAMES = (EMITTER_MODIFIER, MODIFIER, PARTICLE_MODIFIER)
 
 
 def build_assets(mark=True):
-    """Create the groups and material in the current file; returns the (emitter, simulation)
-    modifier groups."""
+    """Create the groups and materials in the current file; returns the (emitter, simulation)
+    modifier groups; the Pyro Particles group is bpy.data.node_groups[PARTICLE_MODIFIER]."""
     layer = build_turbulence_layer()
     collider = build_collider()
     material = (build_material(), build_flame_preview_material())
@@ -2297,7 +2790,7 @@ def build_assets(mark=True):
         "Pyro Burst": build_burst(),
         "Pyro Trails": build_trails(),
         "Pyro Fill": build_fill(),
-        "Pyro Particles": build_particles(),
+        PARTICLE_SOURCE: build_particles(),
         "Pyro Preset": build_solver_preset(layer),
         "Pyro Gather": build_gather(),
         "Pyro Domain": build_domain(),
@@ -2309,9 +2802,11 @@ def build_assets(mark=True):
     }
     emitter = build_emitter_modifier(blocks)
     simulation = build_simulation_modifier(blocks, material)
+    particles = build_particle_modifier(build_particle_material())
     if mark:
         for tree, catalog in [(blocks[name], CATALOG_PYRO) for name in BLOCK_NAMES] + [
-                (emitter, CATALOG_PHYSICS), (simulation, CATALOG_PHYSICS)]:
+                (emitter, CATALOG_PHYSICS), (simulation, CATALOG_PHYSICS),
+                (particles, CATALOG_PHYSICS)]:
             tree.asset_mark()
             tree.asset_data.catalog_id = catalog[0]
             tree.asset_data.description = tree.description

@@ -241,7 +241,10 @@ CellType Topology::type_at(const int x, const int y, const int z) const
 
 bool Topology::is_obstacle(const int x, const int y, const int z) const
 {
-  if (obstacle.empty()) {
+  /* Bricks along the far sides can reach past the domain (open borders): no obstacle there. */
+  if (obstacle.empty() || x < 0 || y < 0 || z < 0 || x >= extent.x || y >= extent.y ||
+      z >= extent.z)
+  {
     return false;
   }
   const std::size_t voxel = dense_index(extent, x, y, z);

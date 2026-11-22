@@ -151,6 +151,17 @@ if(MANTA_IMPROVE_BUILD_GPU)
       # Open borders and fading smoke and heat.
       add_test(NAME sparse_gas_gpu_open_fade_tests
                COMMAND sparse_gas_gpu_tests 32 12 --open --fade 0.5 --sources fire)
+      # Open borders with an obstacle on a domain that is not a whole number of bricks, and
+      # every new device buffer filled with garbage (as real GPUs leave it): nothing may read
+      # memory that was never written, or obstacle bits from outside the domain.
+      add_test(NAME sparse_gas_gpu_poisoned_open_obstacle_tests
+               COMMAND sparse_gas_gpu_tests 21 8 --open --side-obstacle --sources fire)
+      set_tests_properties(sparse_gas_gpu_poisoned_open_obstacle_tests PROPERTIES
+                           ENVIRONMENT "MANTA_GPU_POISON=ffffffff")
+      add_test(NAME sparse_gas_gpu_poisoned_fire_tests
+               COMMAND sparse_gas_gpu_tests 29 8 --moving --sources fire --cfl 0.5)
+      set_tests_properties(sparse_gas_gpu_poisoned_fire_tests PROPERTIES
+                           ENVIRONMENT "MANTA_GPU_POISON=3f800000")
       add_test(NAME sparse_gas_gpu_expansion_tests
                COMMAND sparse_gas_gpu_tests 32 10 --empty --sources fire --expansion)
       set_tests_properties(
@@ -162,7 +173,8 @@ if(MANTA_IMPROVE_BUILD_GPU)
         sparse_gas_gpu_fire_tests sparse_gas_gpu_layers_tests sparse_gas_gpu_expansion_tests
         sparse_gas_gpu_turbulence_once_tests sparse_gas_gpu_half_tests
         sparse_gas_gpu_open_fade_tests
-        sparse_gas_gpu_cold_pressure_tests
+        sparse_gas_gpu_cold_pressure_tests sparse_gas_gpu_poisoned_open_obstacle_tests
+        sparse_gas_gpu_poisoned_fire_tests
         PROPERTIES SKIP_RETURN_CODE 77
       )
     endif()

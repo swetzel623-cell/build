@@ -24,6 +24,8 @@ using namespace manta_improve;
 
 /** Put a plate above the plume, as an obstacle. */
 bool with_obstacle = false;
+/** An obstacle layer along the -x side of the domain (with open borders: a wall there). */
+bool with_side_obstacle = false;
 /** A plate that starts above the plume and moves down one voxel per frame. */
 bool with_moving = false;
 /** A sphere emitting smoke and heat under the plume: 0 none, 1 raising, 2 adding. */
@@ -61,6 +63,14 @@ sparse::DenseFields blob(const sparse::Extent extent)
           dense.density[i] = 1.0f;
           dense.temperature[i] = 1.0f;
         }
+      }
+    }
+  }
+  if (with_side_obstacle) {
+    dense.obstacle.assign(count, 0);
+    for (int z = 0; z < extent.z; ++z) {
+      for (int y = 0; y < extent.y; ++y) {
+        dense.obstacle[static_cast<std::size_t>(extent.x) * (y + extent.y * z)] = 1;
       }
     }
   }
@@ -406,6 +416,29 @@ int compare(gpu::SparseGasGpu &solver, const int resolution, const int steps)
       std::cout << "FAIL: topologies diverged at step " << i << '\n';
       return 1;
     }
+    /* Bricks along the far sides reach past the domain. With open borders those cells are
+     * open; the obstacle mask has no bits for them (reading it there wrapped into the next
+     * row, or past the mask's end into memory never written). */
+    for (const sparse::State *state : {&cpu, &device}) {
+      const sparse::Topology &t = state->topology;
+      if (!t.extent.open) {
+        continue;
+      }
+      for (std::size_t slot = 0; slot < t.brick_count(); ++slot) {
+        for (int local = 0; local < 512; ++local) {
+          const int x = t.brick_coords[slot * 4] * 8 + (local & 7);
+          const int y = t.brick_coords[slot * 4 + 1] * 8 + ((local >> 3) & 7);
+          const int z = t.brick_coords[slot * 4 + 2] * 8 + (local >> 6);
+          const bool outside = x >= t.extent.x || y >= t.extent.y || z >= t.extent.z;
+          if (outside && z > 0 && t.cell_type[slot * 512 + std::size_t(local)] == 2) {
+            std::cout << "FAIL: " << (state == &cpu ? "CPU" : "device")
+                      << " has a solid cell outside the domain at " << x << ' ' << y << ' '
+                      << z << ", step " << i << '\n';
+            return 1;
+          }
+        }
+      }
+    }
     if (cpu.topology.cell_type != device.topology.cell_type) {
       std::size_t differ = 0, first = 0;
       for (std::size_t k = 0; k < cpu.topology.cell_type.size() &&
@@ -592,6 +625,9 @@ int main(int argc, char **argv)
     }
     else if (std::string(argv[i]) == "--resync") {
       resync = true;
+    }
+    else if (std::string(argv[i]) == "--side-obstacle") {
+      with_side_obstacle = true;
     }
     else if (std::string(argv[i]) == "--obstacle") {
       with_obstacle = true;

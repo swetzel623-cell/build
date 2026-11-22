@@ -763,10 +763,14 @@ Compute::Compute() : impl_(std::make_unique<Impl>())
     features.pNext = &storage16;
     get_features2(v.physical, &features);
   }
-  v.half_storage = storage16.storageBuffer16BitAccess == VK_TRUE;
+  /* The kernels are SPIR-V 1.0, where storage buffers are Uniform blocks with BufferBlock
+   * decoration: their 16-bit members need uniformAndStorageBuffer16BitAccess as well. */
+  v.half_storage = storage16.storageBuffer16BitAccess == VK_TRUE &&
+                   storage16.uniformAndStorageBuffer16BitAccess == VK_TRUE;
   VkPhysicalDevice16BitStorageFeatures enabled16{};
   enabled16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
   enabled16.storageBuffer16BitAccess = VK_TRUE;
+  enabled16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
   if (v.half_storage) {
     device_info.pNext = &enabled16;
   }
@@ -918,6 +922,15 @@ Compute::Buffer Compute::create_buffer(const std::size_t bytes)
                 memory);
   buffer.handle = reinterpret_cast<std::uint64_t>(handle);
   buffer.memory = reinterpret_cast<std::uint64_t>(memory);
+  static const char *const poison = std::getenv("MANTA_GPU_POISON");
+  if (poison && poison[0]) {
+    /* Debugging aid: new device memory holds whatever was there before on most GPUs, so fill
+     * it with a recognisable pattern (hex word, e.g. 3f800000 = 1.0f) to expose reads of
+     * buffer contents that were never written. */
+    begin();
+    fill(buffer, static_cast<std::uint32_t>(std::strtoul(poison, nullptr, 16)));
+    submit();
+  }
   return buffer;
 }
 
@@ -1110,6 +1123,25 @@ double Compute::submit()
     throw std::logic_error("submit without begin");
   }
   v.flush_pending();
+  if (!v.downloads.empty()) {
+    /* A fence wait does not make device writes visible to the host: the downloads' copies
+     * need a dependency on host reads, or the host may read the shared staging arena's
+     * previous contents (another transfer of an earlier submission). */
+    VkMemoryBarrier to_host{};
+    to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(v.commands,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT,
+                         0,
+                         1,
+                         &to_host,
+                         0,
+                         nullptr,
+                         0,
+                         nullptr);
+  }
   if (v.timestamps) {
     vkCmdWriteTimestamp(v.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, v.timestamps, 1);
   }

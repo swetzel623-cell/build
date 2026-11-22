@@ -12,7 +12,9 @@ layout(std430, binding = 10) readonly buffer Obstacle { uint obstacle_bits[]; };
 
 bool is_obstacle(ivec3 c)
 {
-  if (P.flags.x == 0) {
+  /* With open borders the bricks along the far sides reach past the domain, where the mask
+   * has no bits: indexing it there would read the next row, or past its end. */
+  if (P.flags.x == 0 || any(greaterThanEqual(c, P.extent.xyz)) || any(lessThan(c, ivec3(0)))) {
     return false;
   }
   int voxel = c.x + P.extent.x * (c.y + P.extent.y * c.z);
